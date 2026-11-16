@@ -60,9 +60,35 @@ int64_t g_perMs = 1;
 
 CRITICAL_SECTION g_hostLock;
 
+volatile int g_slowLogMs = 0; // while set, every log line takes this long (a slow disk)
+
 void __cdecl Log(const D2RL::PluginContext*, const char* message) noexcept {
 	printf("  [plugin] %s\n", message);
 	fflush(stdout);
+	if (g_slowLogMs > 0) Sleep(static_cast<DWORD>(g_slowLogMs));
+}
+
+// The loader's logWarn: stores the line on the disk before it returns, the way D2RLoader's
+// logger does. For g_flushMs it keeps writing and flushing, so the disk wait is long enough
+// to be seen.
+std::wstring g_flushPath;
+volatile int g_flushMs = 0;
+__attribute__((noinline)) void __cdecl HostLogWarn(const D2RL::PluginContext*, const char* message) noexcept {
+	printf("  [plugin, to disk] %s\n", message);
+	const HANDLE file = CreateFileW(g_flushPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) return;
+	static char line[4096];
+	memset(line, 'x', sizeof(line));
+	LARGE_INTEGER frequency, start, now;
+	QueryPerformanceFrequency(&frequency);
+	QueryPerformanceCounter(&start);
+	do {
+		DWORD written = 0;
+		WriteFile(file, line, sizeof(line), &written, nullptr);
+		FlushFileBuffers(file);
+		QueryPerformanceCounter(&now);
+	} while ((now.QuadPart - start.QuadPart) * 1000 < frequency.QuadPart * g_flushMs);
+	CloseHandle(file);
 }
 bool __cdecl EnsureConfig(const D2RL::PluginContext*, const char*) noexcept {
 	return true;
@@ -201,7 +227,7 @@ D2RL::ServiceQueryResult __cdecl QueryService(const D2RL::PluginContext*, D2RL::
 // --- the "game" ------------------------------------------------------------------------------
 
 using SlowFn = uint64_t (*)(int);
-SlowFn g_slowBurn = nullptr, g_slowWait = nullptr;
+SlowFn g_slowBurn = nullptr, g_slowWait = nullptr, g_slowLog = nullptr;
 D2RL::PluginContext g_context {};
 uint64_t            g_frameNumber = 0;
 bool                g_deliverFrames = true;
@@ -407,7 +433,12 @@ int main(int argc, char** argv) {
 	}
 	g_slowBurn = reinterpret_cast<SlowFn>(reinterpret_cast<void*>(GetProcAddress(slow, "SlowBurn")));
 	g_slowWait = reinterpret_cast<SlowFn>(reinterpret_cast<void*>(GetProcAddress(slow, "SlowWait")));
-	if (g_slowBurn == nullptr || g_slowWait == nullptr) return 2;
+	g_slowLog = reinterpret_cast<SlowFn>(reinterpret_cast<void*>(GetProcAddress(slow, "SlowLog")));
+	using SetLogFn  = void (*)(void (*)(const void*, const char*));
+	const auto setLog = reinterpret_cast<SetLogFn>(reinterpret_cast<void*>(GetProcAddress(slow, "SetLog")));
+	if (g_slowBurn == nullptr || g_slowWait == nullptr || g_slowLog == nullptr || setLog == nullptr) return 2;
+	setLog(reinterpret_cast<void (*)(const void*, const char*)>(reinterpret_cast<void*>(&HostLogWarn)));
+	g_flushPath = Wide(work + "\\flush-test.log");
 	if (!InstallFakeHook()) {
 		printf("could not set up the stand-in hook\n");
 		return 2;
@@ -436,7 +467,8 @@ int main(int argc, char** argv) {
 
 	static D2RL::PluginApi api {};
 	api.apiSize                = D2RL::PluginApiSize;
-	api.logInfo = api.logWarn = api.logError = Log;
+	api.logInfo = api.logError = Log;
+	api.logWarn                = HostLogWarn;
 	api.ensureConfig           = EnsureConfig;
 	api.readConfig             = ReadConfig;
 	api.writeConfig            = WriteConfig;
@@ -490,6 +522,23 @@ int main(int argc, char** argv) {
 	if (full) {
 		Mark("steady");
 		RunFrames(1200);
+
+		// Lag Finder's own log line takes half a second; the stall right after it must still
+		// be traced (the line is written by its writer thread, not by the watcher).
+		Mark("slow-log");
+		g_slowLogMs = 500;
+		CallPlugin(g_slowBurn, 120);
+		RunFrames(150);
+		CallPlugin(g_slowBurn, 120);
+		RunFrames(1400);
+		g_slowLogMs = 0;
+
+		// The other plugin writes a log line and the loader waits for the disk to store it.
+		Mark("disk-log");
+		g_flushMs = 200;
+		CallPlugin(g_slowLog, 0);
+		g_flushMs = 0;
+		RunFrames(400);
 
 		Mark("plugin-burn");
 		CallPlugin(g_slowBurn, 150);
@@ -567,6 +616,15 @@ int main(int argc, char** argv) {
 		Check(burn.find("act 1, level 3") != std::string::npos, "plugin burn: the level is given");
 
 		Check(Count(Section(spikes, "steady"), "STALL") == 0, "steady frames: no stall");
+
+		const std::string slowLog = Section(spikes, "slow-log");
+		Check(Count(slowLog, "FRAME STALL") == 2, "slow log: both stalls written");
+		Check(Count(slowLog, "main cause: slow_plugin.dll (plugin)") == 2, "slow log: the stall after a slow log line is traced too");
+
+		const std::string diskLog = Section(spikes, "disk-log");
+		Check(Count(diskLog, "FRAME STALL") == 1, "disk log: one frame stall");
+		Check(diskLog.find("main cause: slow_plugin.dll writing a log line") != std::string::npos, "disk log: named as the other plugin writing a log line");
+		Check(diskLog.find("waiting for the disk to store a file") != std::string::npos, "disk log: doing names the wait for the disk");
 
 		const std::string wait = Section(spikes, "game-wait");
 		Check(Count(wait, "FRAME STALL") == 1 && wait.find("mostly waiting, in D2R") != std::string::npos, "game waiting: reported as waiting, in the game");

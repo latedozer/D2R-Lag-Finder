@@ -149,6 +149,43 @@ int main(int argc, char** argv) {
 	if (game.timestamp == 0x6ab3782c) {
 		Check(text.find("called from D2R+0x406550") != std::string::npos, "the call chain names the game function that called the plugin");
 	}
+	Check(text.find("of the samples") != std::string::npos || text.find("of the time") == std::string::npos, "samples without times are counted as samples");
+
+	// 4. a plugin writing a log line, where one look waited 490 ms for the disk, beside a quick
+	//    look in the game: the time-weighted report blames the disk, named after the plugin.
+	if (game.timestamp == 0x6ab3782c) {
+		lag::Module& ntdll = *table.Find(S + 0x500);
+		ntdll.exportsLoaded = true;
+		ntdll.exports       = { { 0x500, "NtFlushBuffersFile" } };
+		table.logWriters    = { G + 0x7cb830 }; // stands for the loader's log function
+		std::vector<lag::Sample> timed;
+		lag::Sample              flush;
+		for (const uint64_t pc : { S + 0x500, G + 0x7cb830 + 4, P + 0x3310, G + 0x406550 + 30 }) {
+			flush.pc[flush.depth++] = pc;
+		}
+		flush.weight  = 490;
+		flush.stuckMs = 490;
+		timed.push_back(flush);
+		lag::Sample quick;
+		for (const uint64_t pc : { G + 0x492cf0 + 12, G + 0x406550 + 30 }) {
+			quick.pc[quick.depth++] = pc;
+		}
+		quick.weight = 2;
+		timed.push_back(quick);
+		timed.push_back(quick);
+		lag::Blame        disk;
+		const std::string diskText = lag::DescribeSamples(table, timed.data(), timed.size(), "  ", &disk);
+		printf("%s  main cause: %s\n", diskText.c_str(), disk.disk.c_str());
+		Check(disk.kindNote == "disk" && disk.label == "d2rl-example.dll writing a log line", "a log line written to disk is the main cause, named after the plugin");
+		Check(disk.share > 0.98, "the waiting look counts for the time it waited (99%, not 1 of 3 samples)");
+		Check(disk.disk.find("490 ms") != std::string::npos, "the wait for the disk is given");
+		Check(diskText.find("waiting for the disk to store a file 99%") != std::string::npos, "doing: the disk wait is named");
+
+		table.logWriters.clear(); // the same flush outside a log call: a file, not a log line
+		lag::Blame file;
+		lag::DescribeSamples(table, timed.data(), timed.size(), "  ", &file);
+		Check(file.label == "d2rl-example.dll writing a file", "a flush outside a log call is a file being written");
+	}
 
 	printf("%s\n", g_failed == 0 ? "core test: ok" : "core test: FAILED");
 	return g_failed == 0 ? 0 : 1;

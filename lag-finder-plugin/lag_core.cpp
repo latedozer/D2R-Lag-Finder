@@ -461,6 +461,7 @@ namespace {
 struct Place {
 	const Module* module = nullptr;
 	std::string   label;
+	uint64_t      start = 0; // address of the start of the function (or the address itself)
 };
 
 Place Resolve(ModuleTable& modules, uint64_t address, bool callSite) {
@@ -468,6 +469,7 @@ Place Resolve(ModuleTable& modules, uint64_t address, bool callSite) {
 	const uint64_t look = callSite ? address - 1 : address;
 	Module*        module = modules.Find(look);
 	char           text[200];
+	place.start = look;
 	if (module == nullptr) {
 		snprintf(text, sizeof(text), "(no module) 0x%llx", static_cast<unsigned long long>(address));
 		place.label = text;
@@ -476,6 +478,9 @@ Place Resolve(ModuleTable& modules, uint64_t address, bool callSite) {
 	place.module         = module;
 	const uint32_t rva   = static_cast<uint32_t>(look - module->base);
 	const uint32_t start = FunctionStart(*module, rva);
+	if (start != 0xFFFFFFFFU) {
+		place.start = module->base + start;
+	}
 	if (module->kind != Kind::Game) {
 		LoadExports(*module);
 		const auto next = std::upper_bound(module->exports.begin(), module->exports.end(), rva, [](uint32_t value, const Export& e) { return value < e.rva; });
@@ -492,12 +497,13 @@ Place Resolve(ModuleTable& modules, uint64_t address, bool callSite) {
 	return place;
 }
 
-enum class Doing { Running, Waiting, Files, Memory, Count };
+enum class Doing { Running, Waiting, Files, Disk, Memory, Count };
 
 const char* DoingText(Doing doing) {
 	switch (doing) {
 	case Doing::Waiting: return "waiting";
 	case Doing::Files: return "reading or writing files";
+	case Doing::Disk: return "waiting for the disk to store a file";
 	case Doing::Memory: return "asking the system for memory";
 	default: return "running";
 	}
@@ -525,8 +531,13 @@ Doing Classify(const Place& top) {
 	                "SleepConditionVariable", "WaitForAlert" })) {
 		return Doing::Waiting;
 	}
+	// A flush makes the caller wait until the disk has stored the file, which can take far
+	// longer than writing it did.
+	if (Has(name, { "FlushBuffersFile", "FlushFileBuffers" })) {
+		return Doing::Disk;
+	}
 	if (Has(name, { "ReadFile", "WriteFile", "CreateFile", "OpenFile", "QueryDirectoryFile", "QueryAttributesFile", "QueryFullAttributesFile", "QueryInformationFile",
-	                "SetInformationFile", "FlushBuffersFile", "CreateSection", "MapViewOfSection", "UnmapViewOfSection", "FsControlFile", "QueryVolumeInformationFile" })) {
+	                "SetInformationFile", "CreateSection", "MapViewOfSection", "UnmapViewOfSection", "FsControlFile", "QueryVolumeInformationFile" })) {
 		return Doing::Files;
 	}
 	if (Has(name, { "AllocateVirtualMemory", "FreeVirtualMemory", "ProtectVirtualMemory" })) {
@@ -535,10 +546,10 @@ Doing Classify(const Place& top) {
 	return Doing::Running;
 }
 
-using Tally = std::map<std::string, int>;
+using Tally = std::map<std::string, double>; // weighted: ms of time, or a count when every sample weighs 1
 
-std::vector<std::pair<std::string, int>> Ranked(const Tally& tally) {
-	std::vector<std::pair<std::string, int>> out(tally.begin(), tally.end());
+std::vector<std::pair<std::string, double>> Ranked(const Tally& tally) {
+	std::vector<std::pair<std::string, double>> out(tally.begin(), tally.end());
 	std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
 	return out;
 }
@@ -576,20 +587,43 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 		}
 		return it->second;
 	};
+	const auto isLogWriter = [&](uint64_t start) {
+		return std::find(modules.logWriters.begin(), modules.logWriters.end(), start) != modules.logWriters.end();
+	};
 
-	int                         doing[static_cast<int>(Doing::Count)] = {};
-	Tally                       owners, plugins, functions, systemTops, chains;
+	// Every sample counts for the time it stands for. When no sample carries a time, each
+	// counts as 1 and the shares are shares of the samples, as before.
+	bool timed = false;
+	for (size_t s = 0; s < count; ++s) {
+		timed = timed || samples[s].weight > 0;
+	}
+	const auto weightOf = [&](const Sample& sample) -> double {
+		return timed ? std::max(0.01, static_cast<double>(sample.weight)) : 1.0;
+	};
+
+	double                      doing[static_cast<int>(Doing::Count)] = {};
+	Tally                       owners, plugins, functions, systemTops, chains, disk;
+	std::map<std::string, int>  chainSamples;
+	std::map<std::string, double> diskLongest;
 	std::map<std::string, Kind> ownerKind;
+	double                      total = 0;
 	for (size_t s = 0; s < count; ++s) {
 		const Sample& sample = samples[s];
 		if (sample.depth == 0) {
 			continue;
 		}
-		const Place& top = place(sample.pc[0], false);
-		++doing[static_cast<int>(Classify(top))];
-		int owner = -1, plugin = -1;
+		const double w = weightOf(sample);
+		total += w;
+		const Place& top     = place(sample.pc[0], false);
+		const Doing  activity = Classify(top);
+		doing[static_cast<int>(activity)] += w;
+		int  owner = -1, plugin = -1;
+		bool logLine = false;
 		for (int i = 0; i < sample.depth; ++i) {
 			const Place& at = place(sample.pc[i], i != 0);
+			if (isLogWriter(at.start)) {
+				logLine = true;
+			}
 			if (at.module == nullptr || at.module->kind == Kind::System) {
 				continue;
 			}
@@ -597,19 +631,21 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 				owner = i;
 			}
 			if (at.module->kind == Kind::Plugin) {
+				// The first plugin outwards is the one whose call this is. A log writer counts
+				// only below it (called by it); one further out is not this plugin's line.
 				plugin = i;
 				break;
 			}
 		}
 		if (owner < 0) {
-			++owners["system libraries only"];
+			owners["system libraries only"] += w;
 			ownerKind["system libraries only"] = Kind::System;
-			++functions[top.label];
+			functions[top.label] += w;
 		} else {
 			const Place& at = place(sample.pc[owner], owner != 0);
-			++owners[at.module->name];
+			owners[at.module->name] += w;
 			ownerKind[at.module->name] = at.module->kind;
-			++functions[at.label];
+			functions[at.label] += w;
 			std::string chain = at.label;
 			for (int i = owner + 1, shown = 1; i < sample.depth && shown < 8; ++i) {
 				const Place& caller = place(sample.pc[i], true);
@@ -620,17 +656,32 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 				chain += caller.label;
 				++shown;
 			}
-			++chains[chain];
+			chains[chain] += w;
+			++chainSamples[chain];
 		}
 		if (owner != 0) {
-			++systemTops[top.label];
+			systemTops[top.label] += w;
 		}
+		std::string who;
 		if (plugin >= 0) {
-			++plugins[place(sample.pc[plugin], plugin != 0).module->name];
+			who = place(sample.pc[plugin], plugin != 0).module->name;
+			plugins[who] += w;
+		} else if (owner >= 0) {
+			who = place(sample.pc[owner], owner != 0).module->name;
+		}
+		// Waiting for the disk: a flush, or any file call made while writing a log line.
+		if (activity == Doing::Disk || (logLine && activity == Doing::Files)) {
+			std::string key = who.empty() ? std::string("a system library") : who;
+			key += logLine ? " writing a log line" : " writing a file";
+			disk[key] += w;
+			diskLongest[key] = std::max(diskLongest[key], static_cast<double>(sample.stuckMs));
 		}
 	}
+	if (total <= 0) {
+		return out;
+	}
+	const char* unit = timed ? "of the time" : "of the samples";
 
-	const double total = static_cast<double>(count);
 	Append(out, "%sdoing:", indent);
 	bool any = false;
 	for (int i = 0; i < static_cast<int>(Doing::Count); ++i) {
@@ -660,13 +711,13 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 		}
 		out += "\n";
 	} else {
-		Append(out, "%sinside a plugin's call: none of the samples\n", indent);
+		Append(out, "%sinside a plugin's call: none %s\n", indent, unit);
 	}
 
 	const auto rankedFunctions = Ranked(functions);
 	Append(out, "%shottest functions:\n", indent);
 	for (size_t i = 0; i < rankedFunctions.size() && i < 8; ++i) {
-		if (i >= 3 && rankedFunctions[i].second * 50 < static_cast<int>(count)) {
+		if (i >= 3 && rankedFunctions[i].second * 50 < total) {
 			break; // under 2%
 		}
 		Append(out, "%s   %3.0f%%  %s\n", indent, 100.0 * rankedFunctions[i].second / total, rankedFunctions[i].first.c_str());
@@ -681,12 +732,30 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 		out += "\n";
 	}
 
+	const auto rankedDisk = Ranked(disk);
+	if (!rankedDisk.empty()) {
+		Append(out, "%swaiting for the disk:", indent);
+		for (size_t i = 0; i < rankedDisk.size() && i < 3; ++i) {
+			Append(out, "%s %s %.0f%%", i != 0 ? "," : "", rankedDisk[i].first.c_str(), 100.0 * rankedDisk[i].second / total);
+			if (diskLongest[rankedDisk[i].first] >= 1) {
+				Append(out, " (one wait of %.0f ms)", diskLongest[rankedDisk[i].first]);
+			}
+		}
+		out += "\n";
+	}
+
 	const auto rankedChains = Ranked(chains);
 	for (size_t i = 0; i < rankedChains.size() && i < 2; ++i) {
 		if (i == 1 && rankedChains[i].second * 5 < rankedChains[0].second) {
 			break;
 		}
-		Append(out, "%s%s call chain (%d of %u samples):\n", indent, i == 0 ? "most common" : "next most common", rankedChains[i].second, static_cast<unsigned>(count));
+		const int n = chainSamples[rankedChains[i].first];
+		if (timed) {
+			Append(out, "%s%s call chain (%.0f%% of the time, %d of %u samples):\n", indent, i == 0 ? "most common" : "next most common", 100.0 * rankedChains[i].second / total, n,
+			       static_cast<unsigned>(count));
+		} else {
+			Append(out, "%s%s call chain (%d of %u samples):\n", indent, i == 0 ? "most common" : "next most common", n, static_cast<unsigned>(count));
+		}
 		const std::string& chain = rankedChains[i].first;
 		size_t             from  = 0;
 		bool               head  = true;
@@ -704,7 +773,24 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 
 	if (blame != nullptr) {
 		blame->waiting = doing[static_cast<int>(Doing::Waiting)] / total;
-		if (!rankedPlugins.empty() && rankedPlugins[0].second * 10 >= static_cast<int>(count) * 4) {
+		if (!rankedDisk.empty() && rankedDisk[0].second * 10 >= total * 4) {
+			const std::string& key  = rankedDisk[0].first;
+			const bool         line = key.size() > 19 && key.compare(key.size() - 19, 19, " writing a log line") == 0;
+			blame->label            = key;
+			blame->kindNote         = "disk";
+			blame->share            = rankedDisk[0].second / total;
+			char text[400];
+			snprintf(text, sizeof(text), "%s: %s (%.0f%% %s", key.c_str(),
+			         line ? "the loader stores every log line on the disk before it goes on, and the game waited for that"
+			              : "the game waited for the disk to store it",
+			         blame->share * 100, unit);
+			blame->disk = text;
+			if (diskLongest[key] >= 1) {
+				snprintf(text, sizeof(text), "; one wait for the disk took %.0f ms", diskLongest[key]);
+				blame->disk += text;
+			}
+			blame->disk += ")";
+		} else if (!rankedPlugins.empty() && rankedPlugins[0].second * 10 >= total * 4) {
 			blame->label    = rankedPlugins[0].first;
 			blame->kindNote = KindNote(Kind::Plugin);
 			blame->share    = rankedPlugins[0].second / total;

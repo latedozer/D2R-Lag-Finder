@@ -34,7 +34,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.1.1";
+constexpr const char* kVersion        = "0.2.0";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -75,13 +75,93 @@ int64_t Ticks(double ms) {
 	return static_cast<int64_t>(ms * g_ticksPerMs);
 }
 
+// ---- the writer thread ----------------------------------------------------------------------
+//
+// Everything Lag Finder puts on the disk while the game runs (its log lines, spikes.log, the
+// timeline, the summary ...) is handed to a thread of its own. Writing can wait on the disk for
+// a long time: the loader stores every log line on the disk before its log call returns, and
+// on a busy disk that took up to a second. The watcher must never wait for that, or it misses
+// the stall that comes next.
+
+struct WriteJob {
+	bool         log = false; // a line for the plugin log, else a file
+	std::wstring path;
+	std::string  text;
+	bool         append = false;
+};
+
+CRITICAL_SECTION      g_writeLock;
+std::vector<WriteJob> g_writeQueue; // under g_writeLock
+HANDLE                g_writeEvent = nullptr;
+HANDLE                g_writer     = nullptr;
+std::atomic<bool>     g_writerStop { false };
+std::atomic<uint32_t> g_writeDropped { 0 };
+constexpr size_t      kMaxQueuedWrites = 4000;
+
+bool WriteFileText(const std::wstring& path, const std::string& text, bool append);
+
+bool Queue(WriteJob&& job) {
+	if (g_writer == nullptr) {
+		return false;
+	}
+	EnterCriticalSection(&g_writeLock);
+	const bool room = g_writeQueue.size() < kMaxQueuedWrites;
+	if (room) {
+		g_writeQueue.push_back(std::move(job));
+	}
+	LeaveCriticalSection(&g_writeLock);
+	if (!room) {
+		++g_writeDropped;
+		return true;
+	}
+	SetEvent(g_writeEvent);
+	return true;
+}
+
+// Writes a file now when there is no writer thread (while loading), else hands it over.
+void SaveText(const std::wstring& path, const std::string& text, bool append) {
+	if (!Queue(WriteJob { .log = false, .path = path, .text = text, .append = append })) {
+		WriteFileText(path, text, append);
+	}
+}
+
+DWORD WINAPI WriterMain(void*) {
+	std::vector<WriteJob> jobs;
+	for (;;) {
+		WaitForSingleObject(g_writeEvent, 200);
+		EnterCriticalSection(&g_writeLock);
+		jobs.swap(g_writeQueue);
+		LeaveCriticalSection(&g_writeLock);
+		for (const WriteJob& job : jobs) {
+			if (job.log) {
+				const D2RL::PluginContext* ctx = g_ctx;
+				if (ctx != nullptr) {
+					ctx->LogInfo(job.text.c_str());
+				}
+			} else {
+				WriteFileText(job.path, job.text, job.append);
+			}
+		}
+		const bool done = jobs.empty() && g_writerStop.load();
+		jobs.clear();
+		if (done) {
+			EnterCriticalSection(&g_writeLock);
+			const bool empty = g_writeQueue.empty();
+			LeaveCriticalSection(&g_writeLock);
+			if (empty) {
+				return 0;
+			}
+		}
+	}
+}
+
 void LogF(const char* format, ...) {
 	char    text[1024];
 	va_list args;
 	va_start(args, format);
 	vsnprintf(text, sizeof(text), format, args);
 	va_end(args);
-	if (g_ctx != nullptr) {
+	if (g_ctx != nullptr && !Queue(WriteJob { .log = true, .text = text })) {
 		g_ctx->LogInfo(text);
 	}
 }
@@ -345,6 +425,49 @@ lag::Kind KindOf(uint64_t base, const std::string& name, const std::string& path
 	return lag::Kind::Other;
 }
 
+// The functions a plugin's log call lands in: the loader's logInfo, logWarn and logError, each
+// followed through the jumps a thunk may start with, as the start of the function they reach.
+std::vector<uint64_t> LogWriters(const lag::ModuleTable& table) {
+	std::vector<uint64_t>   out;
+	const D2RL::PluginApi*  api = g_ctx != nullptr ? g_ctx->GetApi() : nullptr;
+	if (!D2RL::HasApi(api)) {
+		return out;
+	}
+	for (const D2RL::LogFn fn : { api->logInfo, api->logWarn, api->logError }) {
+		uint64_t at = reinterpret_cast<uint64_t>(fn);
+		for (int hop = 0; hop < 3 && at != 0; ++hop) {
+			uint8_t code[6] = {};
+			if (!SafeReadBytes(at, code, sizeof(code))) {
+				break;
+			}
+			int32_t rel = 0;
+			if (code[0] == 0xE9) { // jmp rel32
+				memcpy(&rel, code + 1, 4);
+				at = at + 5 + static_cast<int64_t>(rel);
+			} else if (code[0] == 0xFF && code[1] == 0x25) { // jmp [rip+disp32]
+				memcpy(&rel, code + 2, 4);
+				uint64_t target = 0;
+				if (!SafeReadBytes(at + 6 + static_cast<int64_t>(rel), &target, sizeof(target))) {
+					break;
+				}
+				at = target;
+			} else {
+				break;
+			}
+		}
+		const lag::Module* module = table.Find(at);
+		if (module == nullptr) {
+			continue;
+		}
+		const uint32_t start = lag::FunctionStart(*module, static_cast<uint32_t>(at - module->base));
+		const uint64_t entry = start != 0xFFFFFFFFU ? module->base + start : at;
+		if (std::find(out.begin(), out.end(), entry) == out.end()) {
+			out.push_back(entry);
+		}
+	}
+	return out;
+}
+
 void RebuildModules() {
 	HANDLE snapshot = INVALID_HANDLE_VALUE;
 	for (int attempt = 0; attempt < 4 && snapshot == INVALID_HANDLE_VALUE; ++attempt) {
@@ -377,7 +500,9 @@ void RebuildModules() {
 	CloseHandle(snapshot);
 	if (!table.list.empty()) {
 		table.Sort();
+		table.logWriters = LogWriters(table);
 		g_modules.list.swap(table.list);
+		g_modules.logWriters.swap(table.logWriters);
 	}
 }
 
@@ -509,8 +634,14 @@ std::string ThreadLabel(DWORD tid) {
 
 alignas(16) uint8_t g_stackCopy[kStackCopyBytes];
 
+// A look normally takes a fraction of a millisecond. One that takes longer than this before
+// the thread's registers can be read had to wait for the thread to come back from a system
+// call: under Wine a thread can only be paused once it is back from one.
+constexpr double kStuckLookMs = 1.0;
+
 // Between SuspendThread and ResumeThread: no allocation, no logging, no lock.
-bool Capture(ThreadRec& thread, lag::Sample& sample, int64_t* cost) {
+// seenAt: when the thread's registers were read, the moment the sample shows.
+bool Capture(ThreadRec& thread, lag::Sample& sample, int64_t* cost, int64_t* seenAt = nullptr) {
 	alignas(16) CONTEXT context;
 	memset(&context, 0, sizeof(context));
 	context.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
@@ -519,7 +650,8 @@ bool Capture(ThreadRec& thread, lag::Sample& sample, int64_t* cost) {
 	if (SuspendThread(thread.handle) == static_cast<DWORD>(-1)) {
 		return false;
 	}
-	const BOOL ok = GetThreadContext(thread.handle, &context);
+	const BOOL    ok   = GetThreadContext(thread.handle, &context);
+	const int64_t read = Now();
 	if (ok != 0 && thread.tib != nullptr) {
 		const uint64_t low = reinterpret_cast<uint64_t>(thread.tib->StackLimit), high = reinterpret_cast<uint64_t>(thread.tib->StackBase);
 		if (context.Rsp >= low && context.Rsp < high && (context.Rsp & 7) == 0) {
@@ -528,8 +660,12 @@ bool Capture(ThreadRec& thread, lag::Sample& sample, int64_t* cost) {
 		}
 	}
 	ResumeThread(thread.handle);
-	*cost += Now() - before;
+	const int64_t after = Now();
+	if (seenAt != nullptr) {
+		*seenAt = read;
+	}
 	if (ok == 0) {
+		*cost += after - before;
 		return false;
 	}
 	lag::Regs regs;
@@ -539,6 +675,15 @@ bool Capture(ThreadRec& thread, lag::Sample& sample, int64_t* cost) {
 		                          context.R8,  context.R9,  context.R10, context.R11, context.R12, context.R13, context.R14, context.R15 };
 	memcpy(regs.gpr, values, sizeof(values));
 	lag::Unwind(g_modules, regs, lag::StackCopy { context.Rsp, g_stackCopy, copied }, sample);
+
+	// The wait before the registers could be read is the system call's time, not the
+	// looking's, when the thread was in a system call: it was not running game code meanwhile
+	// and would have been waiting for that call anyway.
+	const double         waited = Ms(read - before);
+	const lag::Module*   top    = sample.depth > 0 ? g_modules.Find(sample.pc[0]) : nullptr;
+	const bool           stuck  = waited > kStuckLookMs && top != nullptr && top->kind == lag::Kind::System;
+	sample.stuckMs              = stuck ? static_cast<float>(waited) : 0.0f;
+	*cost += (after - before) - (stuck ? read - before : 0);
 	return true;
 }
 
@@ -658,7 +803,7 @@ void PublishSummary(int64_t now, bool toFile) {
 		g_summaryText = text;
 	}
 	if (toFile) {
-		WriteFileText(g_outDir + L"\\summary.txt", text, false);
+		SaveText(g_outDir + L"\\summary.txt", text, false);
 		g_summaryDirty = false;
 	}
 }
@@ -762,6 +907,7 @@ struct Channel {
 	DWORD                    tid = 0;
 	uint64_t                 cpuAtTrigger = 0;
 	int64_t                  traceCost = 0;
+	int64_t                  lastSeen  = 0; // when the latest look saw the thread
 	std::vector<lag::Sample> samples;
 };
 
@@ -800,6 +946,7 @@ void BeginChannel(Channel& channel, int64_t began, int64_t now, DWORD tid) {
 	channel.began      = began;
 	channel.triggered  = now;
 	channel.nextSample = now;
+	channel.lastSeen   = now;
 	channel.tid        = tid;
 	channel.ignored    = g_cfg.ignoreBackground && !InFront(now);
 	channel.samples.reserve(256);
@@ -909,11 +1056,18 @@ void SampleIfDue(int64_t now) {
 		}
 		ThreadRec*  thread = GetThread(channel->tid);
 		lag::Sample sample;
-		if (thread != nullptr && channel->samples.size() < kMaxSamples && Capture(*thread, sample, &channel->traceCost)) {
+		int64_t     seenAt = 0;
+		if (thread != nullptr && channel->samples.size() < kMaxSamples && Capture(*thread, sample, &channel->traceCost, &seenAt)) {
+			// The look stands for the time since the one before it (since the watch began, for
+			// the first): a look that waited 400 ms for a system call covers those 400 ms.
+			sample.weight     = static_cast<float>(std::max(0.05, Ms(seenAt - channel->lastSeen)));
+			channel->lastSeen = seenAt;
 			channel->samples.push_back(sample);
 		}
-		const double elapsed = Ms(now - channel->triggered);
-		channel->nextSample  = now + Ticks(elapsed < 200 ? g_cfg.sampleMs : elapsed < 1000 ? std::max(5, g_cfg.sampleMs) : 20);
+		// After a look that had to wait, "now" is out of date.
+		const int64_t after   = Now();
+		const double  elapsed = Ms(after - channel->triggered);
+		channel->nextSample   = after + Ticks(elapsed < 200 ? g_cfg.sampleMs : elapsed < 1000 ? std::max(5, g_cfg.sampleMs) : 20);
 		sampled              = true;
 	}
 	if (sampled) {
@@ -922,7 +1076,7 @@ void SampleIfDue(int64_t now) {
 }
 
 void AppendSpike(const std::string& text) {
-	WriteFileText(g_outDir + L"\\spikes.log", text, true);
+	SaveText(g_outDir + L"\\spikes.log", text, true);
 }
 
 void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thresholdMs) {
@@ -981,6 +1135,21 @@ void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thr
 			Add(body, "; the thread used the processor for %.0f ms of that", cpuMs);
 		}
 		Add(body, " (looking held it up for %.1f ms)\n", Ms(channel.traceCost));
+		int    stuckLooks = 0;
+		double stuckMs = 0, longestStuck = 0;
+		for (const lag::Sample& sample : channel.samples) {
+			if (sample.stuckMs > 0) {
+				++stuckLooks;
+				stuckMs += sample.stuckMs;
+				longestStuck = std::max(longestStuck, static_cast<double>(sample.stuckMs));
+			}
+		}
+		if (stuckLooks > 0) {
+			Add(body,
+			    "  %d look%s had to wait %.0f ms in all (the longest %.0f ms) for the thread to come back from a system call, because a thread can not be paused inside "
+			    "one. That time was spent in the call, so it is not counted as the looking's, and each such look stands for the time it waited.\n",
+			    stuckLooks, stuckLooks == 1 ? "" : "s", stuckMs, longestStuck);
+		}
 		body += lag::DescribeSamples(g_modules, channel.samples.data(), channel.samples.size(), "  ", &blame);
 
 		// what else was busy
@@ -1017,13 +1186,16 @@ void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thr
 		}
 
 		char text[300];
-		if (cpuShare >= 0 && cpuShare < 0.3) {
+		if (!blame.disk.empty()) {
+			headline = blame.disk; // waiting for the disk is waiting, but it has a name
+		} else if (cpuShare >= 0 && cpuShare < 0.3) {
 			snprintf(text, sizeof(text), "the thread was mostly waiting, in %s (%s)", blame.label.c_str(), blame.kindNote.c_str());
 			blame.label += ", waiting";
+			headline = text;
 		} else {
-			snprintf(text, sizeof(text), "%s (%s), %.0f%% of the samples", blame.label.c_str(), blame.kindNote.c_str(), blame.share * 100);
+			snprintf(text, sizeof(text), "%s (%s), %.0f%% of the time", blame.label.c_str(), blame.kindNote.c_str(), blame.share * 100);
+			headline = text;
 		}
-		headline = text;
 	} else {
 		headline    = g_cfg.traceStalls ? "not traced (it was over before the watcher looked)" : "not traced (trace_stalls is off)";
 		blame.label = "not traced";
@@ -1265,7 +1437,7 @@ void ProfileStep(int64_t now) {
 	const SYSTEMTIME t = WallClock(g_profile.began);
 	wchar_t          name[80];
 	swprintf(name, 80, L"\\profile-%04d%02d%02d-%02d%02d%02d.txt", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-	WriteFileText(g_outDir + name, text, false);
+	SaveText(g_outDir + name, text, false);
 	LogF("profile of %.0f s written to lag-finder%s", seconds, Narrow(name).c_str());
 	Note("Lag Finder: profile finished, written to lag-finder" + Narrow(name) + "\n");
 	g_profile = Profile {};
@@ -1485,7 +1657,7 @@ void WriteHooks() {
 	for (const auto& [module, count] : perTarget) {
 		Add(text, "   %5d  %s\n", count, module.c_str());
 	}
-	WriteFileText(g_outDir + L"\\hooks.txt", text, false);
+	SaveText(g_outDir + L"\\hooks.txt", text, false);
 	LogF("hook map: %u places written to lag-finder\\hooks.txt", static_cast<unsigned>(g_hookSites.size()));
 	g_hookStage.store(3);
 }
@@ -1515,7 +1687,7 @@ void EverySecond(int64_t now, int seconds) {
 	g_deathMarks[0] = { now, deaths };
 	g_second        = Second {};
 	if (seconds % 5 == 0 && !g_timelineBuffer.empty()) {
-		WriteFileText(g_outDir + L"\\timeline.csv", g_timelineBuffer, true);
+		SaveText(g_outDir + L"\\timeline.csv", g_timelineBuffer, true);
 		g_timelineBuffer.clear();
 	}
 	if (seconds == 5 || seconds == 20 || seconds == 60 || seconds % 120 == 0) {
@@ -1595,7 +1767,7 @@ DWORD WINAPI WatcherMain(void*) {
 		}
 	}
 	if (!g_timelineBuffer.empty()) {
-		WriteFileText(g_outDir + L"\\timeline.csv", g_timelineBuffer, true);
+		SaveText(g_outDir + L"\\timeline.csv", g_timelineBuffer, true);
 	}
 	PublishSummary(Now(), true);
 	return 0;
@@ -1890,6 +2062,17 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 		WriteFileText(spikes, opening, true);
 	}
 
+	// The writer first: from here on every log line and file goes through it.
+	InitializeCriticalSection(&g_writeLock);
+	g_writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	g_writerStop.store(false);
+	if (g_writeEvent != nullptr) {
+		g_writer = CreateThread(nullptr, 0, WriterMain, nullptr, 0, nullptr);
+	}
+	if (g_writer == nullptr) {
+		LogF("could not start the writer thread: files and log lines are written by the watcher itself");
+	}
+
 	g_stop.store(false);
 	g_watcher = CreateThread(nullptr, 0, WatcherMain, nullptr, 0, nullptr);
 	if (g_watcher == nullptr) {
@@ -1907,6 +2090,21 @@ D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
 		WaitForSingleObject(g_watcher, 3000);
 		CloseHandle(g_watcher);
 		g_watcher = nullptr;
+	}
+	// Then the writer, once it has written what the watcher handed it last.
+	if (g_writer != nullptr) {
+		g_writerStop.store(true);
+		SetEvent(g_writeEvent);
+		const bool finished = WaitForSingleObject(g_writer, 4000) == WAIT_OBJECT_0;
+		if (finished) {
+			CloseHandle(g_writer);
+			g_writer = nullptr; // LogF writes directly again
+			CloseHandle(g_writeEvent);
+			g_writeEvent = nullptr;
+			if (g_writeDropped.load() > 0) {
+				LogF("%u writes were dropped because the disk could not keep up", g_writeDropped.load());
+			}
+		}
 	}
 	g_ctx = nullptr;
 }

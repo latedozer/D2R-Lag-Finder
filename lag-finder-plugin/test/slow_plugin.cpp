@@ -31,6 +31,23 @@ __declspec(dllexport) __attribute__((noinline)) uint64_t SlowBurn(int ms) {
 	return result + 1;
 }
 
+// The loader's log function, as the host hands it over (a plugin's log call).
+using LogFn = void (*)(const void* ctx, const char* message);
+LogFn g_log = nullptr;
+
+__declspec(dllexport) void SetLog(LogFn log) {
+	g_log = log;
+}
+
+// Writes one log line through the loader (the host makes that line slow to store).
+__declspec(dllexport) __attribute__((noinline)) uint64_t SlowLog(int) {
+	if (g_log != nullptr) {
+		g_log(nullptr, "slow_plugin: one line for the log");
+	}
+	volatile uint64_t done = 1;
+	return done;
+}
+
 __declspec(dllexport) __attribute__((noinline)) uint64_t SlowWait(int ms) {
 	Sleep(static_cast<DWORD>(ms));
 	volatile uint64_t done = 1;

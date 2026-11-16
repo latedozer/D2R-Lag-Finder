@@ -33,12 +33,31 @@ The guide for using it is `../Lag-Finder-Guide.md`. This file is about the sourc
 4. **Other threads.** 30 ms into a watch, per-thread processor time picks up to three other
    busy threads, which are then sampled too (every third look). Threads started since the
    last listing are only looked for when the stalled thread itself is idle.
-5. **Hook map.** 25 s after the first frame (and on `lag hooks`) the game's `.text` is read for
+5. **Writer thread.** Log lines and every file (spikes.log, timeline, summary, profiles,
+   hooks.txt) are queued for a thread of its own. The loader's logger stores each line on the
+   disk before it returns; under a busy disk that took up to a second, and the watcher must not
+   wait for it. On unload the watcher stops first, then the writer drains the queue.
+6. **Waiting looks.** Under Wine a thread is only paused once it is back from a system call, so
+   a look at a thread inside a slow one waits. When reading the registers took over 1 ms and
+   the thread was in a system library, that wait is recorded on the sample (`stuckMs`) and left
+   out of the looking cost.
+7. **Hook map.** 25 s after the first frame (and on `lag hooks`) the game's `.text` is read for
    `jmp` instructions that leave the image, and function starts for indirect jumps. Each is
    followed through its relay to a module. The frame thread then asks
    `DiagnosticsService::queryHookStatus` about each place (six per frame) for the owner.
 
 ### Blame
+
+Every sample carries the time it stands for (`weight`: the time since the look before it), and
+all shares are shares of that time. A look that waited 400 ms for the disk counts for 400 ms,
+not as one sample among forty quick ones. Profiles and the other threads' samples carry no time
+and count one each, as before.
+
+- *waiting for the disk*: the innermost frame is a flush (`FlushBuffersFile`), or any file call
+  while the chain passes through one of the loader's log functions (`logInfo`/`logWarn`/
+  `logError` from the plugin API, followed through any jump at their start). When that is 40% or
+  more of the time it is the main cause: "<plugin> writing a log line" or "<plugin> writing a
+  file", the plugin being the first one outwards from the call.
 
 For each sample, from the innermost frame outwards:
 - *code running* = the first module that is not a system library;

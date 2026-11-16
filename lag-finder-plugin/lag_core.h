@@ -66,6 +66,9 @@ uint32_t FunctionStart(const Module& module, uint32_t rva);
 
 struct ModuleTable {
 	std::vector<Module> list; // sorted by base
+	// Start addresses of the loader's log functions (the ones a plugin calls to write a log
+	// line). A sample whose call chain passes through one is a plugin writing to its log.
+	std::vector<uint64_t> logWriters;
 	void                Sort();
 	const Module*       Find(uint64_t address) const;
 	Module*             Find(uint64_t address);
@@ -91,6 +94,13 @@ struct StackCopy {
 // One observation of a thread: where it was (pc[0]) and who called that (pc[1] ...).
 struct Sample {
 	uint16_t depth = 0;
+	// The time in ms this look stands for: the time since the look before it. Reports weigh
+	// every sample by it, so a look that had to wait 400 ms counts for those 400 ms.
+	// 0 means "the same as the others" (counts as 1).
+	float    weight  = 0;
+	// How long the look waited for the thread to come back from a system call before it could
+	// be paused (0 when it did not have to wait).
+	float    stuckMs = 0;
 	uint64_t pc[kMaxDepth] = {};
 };
 
@@ -106,9 +116,12 @@ std::string Describe(ModuleTable& modules, uint64_t address, bool callSite);
 
 struct Blame {
 	std::string label;        // short name of the main cause, for the session totals
-	std::string kindNote;     // "plugin", "game", ...
-	double      share = 0;    // 0-1, how much of the samples it explains
-	double      waiting = 0;  // 0-1, share of samples spent waiting
+	std::string kindNote;     // "plugin", "game", "disk", ...
+	double      share = 0;    // 0-1, how much of the time it explains
+	double      waiting = 0;  // 0-1, share of the time spent waiting
+	// Set when waiting for the disk explains most of the time: the whole main-cause line,
+	// for example "d2rl-x.dll writing a log line: ...".
+	std::string disk;
 };
 
 // Text block describing a set of samples of one thread. Lines are indented by `indent`.

@@ -68,7 +68,14 @@ def table(title, key):
         print(f"  {count:4d}x  total {total:6d} ms  worst {worst:5d} ms  {name}")
     print()
 
-table("by main cause:", lambda s: s["what"].lower() + ": " + re.sub(r", \d+% of the samples", "", s["cause"]))
+def cause_key(cause):
+    # "X (plugin), 91% of the samples" / "... of the time" -> "X (plugin)";
+    # "X writing a log line: the loader stores ... (96% ...)" -> "X writing a log line"
+    cause = re.sub(r", \d+% of the (samples|time)$", "", cause)
+    return re.sub(r": (the loader stores|the game waited) .*$", "", cause)
+
+
+table("by main cause:", lambda s: s["what"].lower() + ": " + cause_key(s["cause"]))
 table("by place:", lambda s: (re.match(r"(act \d+, level \d+|not in a game)", s["where"]) or [s["where"][:30]])[0])
 
 # how regularly
