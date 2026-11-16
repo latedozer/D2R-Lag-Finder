@@ -1,0 +1,11 @@
+# build output
+build/
+*.dll
+*.exe
+*.o
+# release folders and archives (published by hand)
+Release*/
+release-*/
+*.zip
+# kept on disk; its source is the first commit
+lag-finder-plugin-0.1.1-backup/

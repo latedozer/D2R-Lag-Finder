@@ -1,0 +1,46 @@
+# Lag Finder
+#
+# Watches every frame and every game update. When one takes too long it looks at what the
+# game was running at that moment and writes it down in
+#     mods\<mod>\d2rloader\lag-finder\spikes.log
+# It changes nothing in the game (no hooks, no patches).
+#
+# In the game's console:  lag             what was measured so far
+#                         lag profile 30  sample steadily for 30 s (for constant low fps)
+#                         lag mark text   put a note at this moment in spikes.log
+#                         lag hooks       list again where plugins hook the game
+
+# false = the plugin does nothing at all.
+enabled = true
+
+# A frame that takes this many milliseconds or more is written up as a stall.
+# 50 = one frame slower than 20 frames a second. Lower it to catch smaller hitches.
+spike_ms = 50
+
+# A game update (monsters, missiles, drops; 25 a second) that runs this many milliseconds
+# late or more is written up as a game update stall.
+tick_spike_ms = 120
+
+# true  = during a stall, look at what the stalled thread is running (pauses that thread for
+#         a fraction of a millisecond, about every 2 ms, only while a stall is going on).
+# false = only time the frames; stalls are listed with where you were but not with a cause.
+#         Use this if the game misbehaves with tracing on.
+trace_stalls = true
+
+# Milliseconds between looks during a stall (1-50). Looks are spaced further apart
+# on their own once a stall has lasted 200 ms.
+sample_ms = 2
+
+# Write timeline.csv: one line a second with frames, average and worst frame time.
+timeline = true
+
+# About 25 s after the first frame, write hooks.txt: every place where a plugin (or the
+# loader) has hooked the game's code, and where it leads.
+hook_map = true
+
+# Ignore slow frames while the game is not the window in front (it is slowed on purpose then).
+ignore_background = true
+
+# Add the number of monsters, missiles and items on the ground to each stall.
+# Only works on the game version the address was found for; otherwise it is left out.
+unit_counts = true
