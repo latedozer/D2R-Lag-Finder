@@ -30,6 +30,7 @@ if command -v wine >/dev/null && command -v x86_64-w64-mingw32-g++ >/dev/null &&
 	for candidate in ../PluginSDK-master/include ../../PluginSDK-master/include; do [ -f "$candidate/D2RLPlugin/api.h" ] && SDK="$candidate" && break; done
 	MINGW=(x86_64-w64-mingw32-g++ -std=c++20 -O1 -fno-optimize-sibling-calls -fno-inline -Wall -Wextra -Wno-missing-field-initializers -static -static-libgcc -static-libstdc++)
 	"${MINGW[@]}" -I "$SDK" -o build/fake_host.exe test/fake_host.cpp || bad "stand-in loader build"
+	"${MINGW[@]}" -shared -o build/D2RCore.dll test/fake_core.cpp || bad "stand-in D2RCore build"
 	export WINEDEBUG=-all
 	run() { # run <name> <mode> <config>
 		local work="build/fake-$1"
@@ -37,6 +38,7 @@ if command -v wine >/dev/null && command -v x86_64-w64-mingw32-g++ >/dev/null &&
 		mkdir -p "$work/d2rloader/plugins" "$work/d2rloader/logs"
 		"${MINGW[@]}" -shared -o "$work/d2rloader/plugins/slow_plugin.dll" test/slow_plugin.cpp || bad "slow plugin build"
 		cp build/d2rl-lag-finder.dll "$work/d2rloader/plugins/"
+		"${MINGW[@]}" -shared -o "$work/d2rloader/plugins/d2rl-background-log-flush.dll" test/fake_background_log_flush.cpp || bad "stand-in Background Log Flush build"
 		timeout 240 wine build/fake_host.exe "$(winepath -w "$PWD/$work/d2rloader/plugins/d2rl-lag-finder.dll")" "$(winepath -w "$PWD/$work/d2rloader/plugins/slow_plugin.dll")" \
 			"$(winepath -w "$PWD/$work")" "$(winepath -w "$PWD/$3")" "$2" > "$N/host-$1.log" 2>&1
 		echo "  [$1] exit code $?"

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <map>
 #include <string>
 #include <vector>
@@ -34,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.2.0";
+constexpr const char* kVersion        = "0.2.1";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -748,10 +749,81 @@ bool Playing(int64_t at) {
 	return g_inGame.load() && joined != 0 && Ms(at - joined) > 3000 && (act == 0 || Ms(at - act) > 3000);
 }
 
+// Who flushes plugin log lines to the disk. D2RLoader's log writer in D2RCore.dll flushes each
+// line through its import of FlushFileBuffers, on the thread that logged. Where that import points
+// now tells it: kernel32 = every line waits for the disk there; the Background Log Flush plugin =
+// the wait is on a background thread. Only read, never changed.
+void** g_coreFlushSlot = nullptr;
+bool   g_coreFlushLooked = false;
+
+void** FindImportSlot(HMODULE module, const char* function) {
+	const auto  base = reinterpret_cast<uintptr_t>(module);
+	const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+		return nullptr;
+	}
+	const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+	if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+		return nullptr;
+	}
+	const IMAGE_DATA_DIRECTORY& imports = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+	if (imports.VirtualAddress == 0) {
+		return nullptr;
+	}
+	for (const auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); d->Name != 0; ++d) {
+		if (d->OriginalFirstThunk == 0 || d->FirstThunk == 0) {
+			continue;
+		}
+		const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + d->OriginalFirstThunk);
+		auto*       slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
+		for (size_t i = 0; names[i].u1.AddressOfData != 0; ++i) {
+			if (!IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal)
+				&& strcmp(reinterpret_cast<const char*>(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + static_cast<uintptr_t>(names[i].u1.AddressOfData))->Name), function) == 0) {
+				return reinterpret_cast<void**>(&slots[i].u1.Function);
+			}
+		}
+	}
+	return nullptr;
+}
+
+std::string LogFlushState() {
+	if (!g_coreFlushLooked) {
+		const HMODULE core = GetModuleHandleW(L"D2RCore.dll");
+		if (core == nullptr) {
+			return "not known (D2RCore.dll is not loaded)";
+		}
+		g_coreFlushSlot   = FindImportSlot(core, "FlushFileBuffers");
+		g_coreFlushLooked = true;
+	}
+	if (g_coreFlushSlot == nullptr) {
+		return "not known (D2RCore.dll does not import FlushFileBuffers by name)";
+	}
+	void*   target = *static_cast<void* volatile*>(g_coreFlushSlot);
+	HMODULE owner  = nullptr;
+	wchar_t path[MAX_PATH] = L"";
+	if (target == nullptr || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(target), &owner)
+		|| GetModuleFileNameW(owner, path, MAX_PATH) == 0) {
+		return "not known (D2RCore's FlushFileBuffers points outside any module)";
+	}
+	const wchar_t* slash = wcsrchr(path, L'\\');
+	std::string    name;
+	for (const wchar_t* c = slash != nullptr ? slash + 1 : path; *c != 0; ++c) {
+		name += static_cast<char>(*c < 128 ? tolower(static_cast<int>(*c)) : '?');
+	}
+	if (name == "d2rl-background-log-flush.dll") {
+		return "in the background, by Background Log Flush (log lines do not wait for the disk)";
+	}
+	if (name == "kernel32.dll" || name == "kernelbase.dll") {
+		return "on the thread that logs: every plugin log line waits for the disk (Background Log Flush takes that wait away)";
+	}
+	return "redirected by " + name + " (not Background Log Flush)";
+}
+
 std::string BuildSummary(int64_t now) {
 	std::string out;
 	Add(out, "Lag Finder %s - started %s, watching for %s (%s of it in a game)\n", kVersion, Stamp(g_totals.startedAt, true).c_str(),
 	    Span(Ms(now - g_totals.startedAt) / 1000).c_str(), Span(g_totals.inGameSeconds).c_str());
+	Add(out, "plugin log lines are flushed to disk %s\n", LogFlushState().c_str());
 	if (g_totals.frames == 0) {
 		out += "no frames seen yet\n";
 		return out;
