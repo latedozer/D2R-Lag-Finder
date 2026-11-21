@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.3.0";
+constexpr const char* kVersion        = "0.3.1";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for

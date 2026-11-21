@@ -22,7 +22,6 @@ constexpr uint64_t kMaxQty       = 0x3719e0; // (item) -> max quantity
 constexpr uint64_t kHasDur       = 0x36ab40; // (item) -> item type has durability
 constexpr uint64_t kDurOn        = 0x373540; // (item) -> durability not switched off (indestructible etc.)
 constexpr uint64_t kHasQty       = 0x3807b0; // (item) -> uses quantity
-constexpr uint64_t kStatEntries  = 0x2f84b0; // (item, stat, out 8-byte entries, max) -> count
 constexpr uint64_t kItemData     = 0x34a500; // (item) -> item data (+0x18 flags)
 constexpr int      kMaxStats     = 512;
 constexpr int      kMaxItems     = 16;
@@ -30,7 +29,6 @@ constexpr int      kMaxCharges   = 16;
 
 using GetStatFn  = int(__fastcall*)(void* unit, int stat, uint16_t layer);
 using ItemIntFn  = int(__fastcall*)(void* item);
-using EntriesFn  = int(__fastcall*)(void* item, int stat, void* out, int max);
 using ItemPtrFn  = void*(__fastcall*)(void* item);
 
 struct StatEntry {
@@ -116,12 +114,6 @@ void ReadCopy(void* unit, Copy& copy) {
 	copy.hasQty        = At<ItemIntFn>(kHasQty)(unit) != 0;
 	copy.quantity      = At<GetStatFn>(kGetStat)(unit, 70, 0);
 	copy.maxQuantity   = At<ItemIntFn>(kMaxQty)(unit);
-	uint32_t entries[64 * 2] = {};
-	const int n = At<EntriesFn>(kStatEntries)(unit, 204, entries, 64);
-	copy.chargeCount = std::clamp(n, 0, kMaxCharges);
-	for (int i = 0; i < copy.chargeCount; ++i) {
-		copy.charges[i] = entries[i * 2 + 1];
-	}
 	if (void* data = At<ItemPtrFn>(kItemData)(unit)) {
 		SafeReadBytes(reinterpret_cast<uintptr_t>(data) + 0x18, &copy.flags, sizeof(copy.flags));
 	}
@@ -129,6 +121,13 @@ void ReadCopy(void* unit, Copy& copy) {
 	SafeReadBytes(reinterpret_cast<uintptr_t>(unit) + 0x88, &list, sizeof(list));
 	copy.baseCount = ReadList(list, 0x30, copy.base);
 	copy.fullCount = ReadList(list, 0xA8, copy.full);
+	// Charged skills = stat 204 entries (layer = skill, value = charges left + max * 256). Taken
+	// from the 16-byte list: the game's 8-byte entry helper 0x2f84b0 gave stat ids, not values.
+	for (int i = 0; i < copy.fullCount && copy.chargeCount < kMaxCharges; ++i) {
+		if (copy.full[i].stat == 204) {
+			copy.charges[copy.chargeCount++] = static_cast<uint32_t>(copy.full[i].value);
+		}
+	}
 }
 
 // What the game's repair-all routine counts as "needs repair" for this copy.
@@ -252,24 +251,31 @@ void __cdecl PrintJob(const D2RL::PluginContext*, void*) noexcept {
 	Add(report, "Lag Finder %s - repair check, %s\n", kVersion, Stamp(Now(), true).c_str());
 	Add(report, "Both copies of every equipped item (client = what your game shows and prices, server = what the game checks the price against).\n");
 	Add(report, "Repair All is dropped when the two prices differ, so any difference below in durability, quantity, charges or stats can be the cause.\n\n");
-	int differing = 0, needClient = 0, needServer = 0;
+	int differing = 0, needClient = 0, needServer = 0, unread = 0;
 	std::string names;
 	for (int i = 0; i < request->count; ++i) {
 		Item& item = request->items[i];
-		Add(report, "%s: %s (id %u)%s\n", SlotName(item.bodyLocation), Code(item.code).c_str(), item.runtimeId,
-		    item.serverResult != 0 ? (" - server copy not read, result " + std::to_string(item.serverResult)).c_str() : "");
+		std::string why;
+		if (item.serverResult != 0) {
+			why = " - server copy not read: " + std::string(item.serverResult == 1000 ? "not among the server's equipped items"
+			                                           : item.serverResult >= 2000      ? "no server player, result " + std::to_string(item.serverResult - 2000)
+			                                           : item.serverResult == 9         ? "stale handle (result 9)"
+			                                                                            : "result " + std::to_string(item.serverResult));
+		}
+		Add(report, "%s: %s (id %u)%s\n", SlotName(item.bodyLocation), Code(item.code).c_str(), item.runtimeId, why.c_str());
 		AddCopy(report, "client", item.client);
 		AddCopy(report, "server", item.server);
 		needClient += item.client.found && NeedsRepair(item.client);
 		needServer += item.server.found && NeedsRepair(item.server);
 		int diffs = 0;
-		if (item.client.found && item.server.found) {
-			diffs += SameCopy(item.client, item.server) ? 0 : 1;
-			diffs += DiffList(report, "own", item.client.base, item.client.baseCount, item.server.base, item.server.baseCount);
-			diffs += DiffList(report, "total", item.client.full, item.client.fullCount, item.server.full, item.server.fullCount);
-		} else {
-			diffs = 1;
+		if (!item.client.found || !item.server.found) {
+			++unread;
+			Add(report, "    -> not compared (%s copy missing)\n\n", !item.client.found ? "client" : "server");
+			continue;
 		}
+		diffs += SameCopy(item.client, item.server) ? 0 : 1;
+		diffs += DiffList(report, "own", item.client.base, item.client.baseCount, item.server.base, item.server.baseCount);
+		diffs += DiffList(report, "total", item.client.full, item.client.fullCount, item.server.full, item.server.fullCount);
 		if (diffs > 0) {
 			++differing;
 			Add(report, "    -> THE TWO COPIES DIFFER\n");
@@ -279,9 +285,12 @@ void __cdecl PrintJob(const D2RL::PluginContext*, void*) noexcept {
 	}
 	Add(console, "Lag Finder repair check: %d equipped items, %d need repair (client) / %d (server). ", request->count, needClient, needServer);
 	if (differing == 0) {
-		Add(console, "Client and server copies agree.");
+		Add(console, unread == 0 ? "Client and server copies agree." : "The copies that could be read agree.");
 	} else {
 		Add(console, "%d differ: %s.", differing, names.c_str());
+	}
+	if (unread > 0) {
+		Add(console, " %d could not be compared.", unread);
 	}
 	Add(console, " Details: lag-finder\\repair-check.txt");
 	Add(report, "%s\n", console.c_str());
@@ -297,11 +306,46 @@ void __cdecl ReadServerItem(const D2RL::PluginContext*, void* nativeItem, void* 
 	ReadCopy(nativeItem, static_cast<Item*>(userData)->server);
 }
 
+struct ServerList {
+	int              count = 0;
+	uint32_t         ids[kMaxItems] = {};
+	D2RL::ItemHandle handles[kMaxItems] = {};
+};
+
+D2RL::Inventory::IterationAction __cdecl CollectServerItem(const D2RL::PluginContext*, const D2RL::Items::ItemInfo* info, void* userData) noexcept {
+	ServerList* list = static_cast<ServerList*>(userData);
+	if (info != nullptr && info->structSize >= D2RL::Items::ItemInfoRequiredSize && list->count < kMaxItems) {
+		list->ids[list->count]       = info->runtimeId;
+		list->handles[list->count++] = info->handle;
+	}
+	return D2RL::Inventory::IterationAction::Continue;
+}
+
 void __cdecl ServerJob(const D2RL::PluginContext* context, void*) noexcept {
 	Request* request = g_request;
+	// Handles taken on the UI thread are refused here (StaleHandle, seen in game 2026-11-21), so
+	// the equipped items are listed again on this thread, as the SDK's game-rules sample does.
+	ServerList         list;
+	D2RL::PlayerHandle player = D2RL::InvalidPlayerHandle;
+	const int          playerResult = static_cast<int>(g_inventory->getLocalPlayer(context, &player));
+	if (playerResult == 0) {
+		const D2RL::Inventory::ItemFilter filter {
+			.structSize    = D2RL::Inventory::ItemFilterSize,
+			.flags         = 0,
+			.containerMask = D2RL::Items::ContainerBit(D2RL::Items::ItemContainer::Equipment),
+			.reserved      = 0,
+		};
+		static_cast<void>(g_inventory->forEachInventoryItem(context, player, &filter, CollectServerItem, &list));
+	}
 	for (int i = 0; i < request->count; ++i) {
 		Item& item        = request->items[i];
-		item.serverResult = static_cast<int>(g_items->editNativeItem(context, item.handle, ReadServerItem, &item));
+		item.serverResult = playerResult == 0 ? 1000 : 2000 + playerResult; // 1000 = not equipped on the server side, 2000+n = no player (result n)
+		for (int j = 0; j < list.count; ++j) {
+			if (list.ids[j] == item.runtimeId) {
+				item.serverResult = static_cast<int>(g_items->editNativeItem(context, list.handles[j], ReadServerItem, &item));
+				break;
+			}
+		}
 	}
 	if (g_threads->runOnUiThread(g_ctx, PrintJob, nullptr) != D2RL::Threads::Result::Success) {
 		LogF("repair check: could not get back to the UI thread");
