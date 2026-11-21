@@ -1,0 +1,393 @@
+// "lag repair": why does Repair All do nothing?
+//
+// The server takes a Repair All only when the price the client sends equals the price the
+// server works out itself (0x53ff16 in the 6ab3782c image: a different number = the request is
+// dropped without a message). Both prices are added up from the client's and the server's own
+// copy of every equipped item. This command reads both copies of every equipped item and lists
+// where they disagree. It changes nothing.
+//
+//   1. UI thread:   the local player's equipped items (SDK handles), then each item's CLIENT
+//                   copy, found by runtime id in the client unit table.
+//   2. game thread: each item's SERVER copy through ItemService::editNativeItem (read only).
+//   3. UI thread:   the comparison to the console; the full report to lag-finder\repair-check.txt.
+//
+// Included inside plugin.cpp's anonymous namespace (uses g_ctx, g_threads, SafeReadBytes, ...).
+
+namespace repair {
+
+// image 6ab3782c functions, the same ones the game's repair-all routine uses
+constexpr uint64_t kGetStat      = 0x2f5020; // (unit, stat, layer) -> value
+constexpr uint64_t kMaxDur       = 0x2f4b60; // (item) -> max durability with bonuses
+constexpr uint64_t kMaxQty       = 0x3719e0; // (item) -> max quantity
+constexpr uint64_t kHasDur       = 0x36ab40; // (item) -> item type has durability
+constexpr uint64_t kDurOn        = 0x373540; // (item) -> durability not switched off (indestructible etc.)
+constexpr uint64_t kHasQty       = 0x3807b0; // (item) -> uses quantity
+constexpr uint64_t kStatEntries  = 0x2f84b0; // (item, stat, out 8-byte entries, max) -> count
+constexpr uint64_t kItemData     = 0x34a500; // (item) -> item data (+0x18 flags)
+constexpr int      kMaxStats     = 512;
+constexpr int      kMaxItems     = 16;
+constexpr int      kMaxCharges   = 16;
+
+using GetStatFn  = int(__fastcall*)(void* unit, int stat, uint16_t layer);
+using ItemIntFn  = int(__fastcall*)(void* item);
+using EntriesFn  = int(__fastcall*)(void* item, int stat, void* out, int max);
+using ItemPtrFn  = void*(__fastcall*)(void* item);
+
+struct StatEntry {
+	uint32_t stat;
+	uint16_t layer;
+	int32_t  value;
+};
+
+struct Copy {
+	bool      found      = false;
+	int       durability = 0, maxDurability = 0, quantity = 0, maxQuantity = 0;
+	bool      hasDur = false, durOn = false, hasQty = false;
+	int       chargeCount = 0;
+	uint32_t  charges[kMaxCharges] = {}; // value word: low byte = charges left, >> 8 = max
+	uint32_t  flags = 0;
+	int       baseCount = 0, fullCount = 0;
+	StatEntry base[kMaxStats];
+	StatEntry full[kMaxStats];
+};
+
+struct Item {
+	D2RL::ItemHandle handle = D2RL::InvalidItemHandle;
+	uint32_t         runtimeId = 0, code = 0;
+	int32_t          bodyLocation = -1;
+	int              serverResult = -1;
+	Copy             client, server;
+};
+
+struct Request {
+	int  count = 0;
+	Item items[kMaxItems];
+};
+
+const D2RL::InventoryService* g_inventory = nullptr;
+const D2RL::ItemService*      g_items     = nullptr;
+std::atomic<bool>             g_busy { false };
+Request*                      g_request = nullptr; // owned by the job chain while g_busy
+
+template <typename Fn> Fn At(uint64_t rva) {
+	return reinterpret_cast<Fn>(g_exeBase + rva);
+}
+
+int ReadList(uintptr_t list, size_t pointerAt, StatEntry* out) {
+	uint8_t head[0xC0] = {};
+	if (list == 0 || !SafeReadBytes(list, head, sizeof(head))) {
+		return -1;
+	}
+	uintptr_t entries = 0;
+	uint32_t  count   = 0;
+	memcpy(&entries, head + pointerAt, sizeof(entries));
+	memcpy(&count, head + pointerAt + 8, sizeof(count));
+	if (entries == 0 || count == 0) {
+		return 0;
+	}
+	count = std::min<uint32_t>(count, kMaxStats);
+	static uint8_t raw[kMaxStats * 16];
+	if (!SafeReadBytes(entries, raw, count * 16)) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		uint16_t layer;
+		uint32_t stat;
+		int32_t  value;
+		memcpy(&layer, raw + i * 16, 2);
+		memcpy(&stat, raw + i * 16 + 4, 4);
+		memcpy(&value, raw + i * 16 + 8, 4);
+		out[i] = { stat, layer, value };
+	}
+	return static_cast<int>(count);
+}
+
+// Reads one copy of an item. `unit` is a live item unit for the calling thread's side.
+void ReadCopy(void* unit, Copy& copy) {
+	uint32_t header[3] = {};
+	if (unit == nullptr || !SafeReadBytes(reinterpret_cast<uintptr_t>(unit), header, sizeof(header)) || header[0] != 4) {
+		return;
+	}
+	copy.found         = true;
+	copy.hasDur        = At<ItemIntFn>(kHasDur)(unit) != 0;
+	copy.durOn         = At<ItemIntFn>(kDurOn)(unit) != 0;
+	copy.durability    = At<GetStatFn>(kGetStat)(unit, 72, 0);
+	copy.maxDurability = At<ItemIntFn>(kMaxDur)(unit);
+	copy.hasQty        = At<ItemIntFn>(kHasQty)(unit) != 0;
+	copy.quantity      = At<GetStatFn>(kGetStat)(unit, 70, 0);
+	copy.maxQuantity   = At<ItemIntFn>(kMaxQty)(unit);
+	uint32_t entries[64 * 2] = {};
+	const int n = At<EntriesFn>(kStatEntries)(unit, 204, entries, 64);
+	copy.chargeCount = std::clamp(n, 0, kMaxCharges);
+	for (int i = 0; i < copy.chargeCount; ++i) {
+		copy.charges[i] = entries[i * 2 + 1];
+	}
+	if (void* data = At<ItemPtrFn>(kItemData)(unit)) {
+		SafeReadBytes(reinterpret_cast<uintptr_t>(data) + 0x18, &copy.flags, sizeof(copy.flags));
+	}
+	uintptr_t list = 0;
+	SafeReadBytes(reinterpret_cast<uintptr_t>(unit) + 0x88, &list, sizeof(list));
+	copy.baseCount = ReadList(list, 0x30, copy.base);
+	copy.fullCount = ReadList(list, 0xA8, copy.full);
+}
+
+// What the game's repair-all routine counts as "needs repair" for this copy.
+bool NeedsRepair(const Copy& c) {
+	if (c.hasDur && c.durOn && c.maxDurability != 0 && c.durability != c.maxDurability) {
+		return true;
+	}
+	if (c.hasQty && c.quantity < c.maxQuantity) {
+		return true;
+	}
+	for (int i = 0; i < c.chargeCount; ++i) {
+		if (static_cast<int>(c.charges[i] & 0xff) < static_cast<int>(c.charges[i] >> 8)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+uintptr_t FindClientItem(uint32_t id) {
+	uintptr_t buckets[128] = {};
+	if (!SafeReadBytes(g_exeBase + kClientUnits + 4 * 0x400, buckets, sizeof(buckets))) {
+		return 0;
+	}
+	int guard = 0;
+	for (uintptr_t unit : buckets) {
+		while (unit != 0 && guard++ < 16384) {
+			uint32_t header[3] = {};
+			if (!SafeReadBytes(unit, header, sizeof(header)) || header[0] != 4) {
+				break;
+			}
+			if (header[2] == id) {
+				return unit;
+			}
+			if (!SafeReadBytes(unit + 0x158, &unit, sizeof(unit))) {
+				break;
+			}
+		}
+	}
+	return 0;
+}
+
+std::string Code(uint32_t code) {
+	std::string text;
+	for (int i = 0; i < 4; ++i) {
+		const char c = static_cast<char>((code >> (8 * i)) & 0xff);
+		if (c > ' ' && c < 127) {
+			text += c;
+		}
+	}
+	return text.empty() ? "?" : text;
+}
+
+const char* SlotName(int32_t location) {
+	static const char* names[] = { "none", "head", "amulet", "body", "right hand", "left hand", "right ring", "left ring", "belt", "feet", "gloves", "right hand (swap)", "left hand (swap)" };
+	return location >= 0 && location <= 12 ? names[location] : "other";
+}
+
+void AddCopy(std::string& out, const char* side, const Copy& c) {
+	if (!c.found) {
+		Add(out, "    %-6s not found\n", side);
+		return;
+	}
+	Add(out, "    %-6s durability %d/%d%s, quantity %d/%d%s, flags 0x%08x, needs repair: %s\n", side, c.durability, c.maxDurability,
+	    !c.hasDur ? " (no durability)" : !c.durOn ? " (durability off)" : "", c.quantity, c.maxQuantity, c.hasQty ? "" : " (no quantity)", c.flags,
+	    NeedsRepair(c) ? "yes" : "no");
+	if (c.chargeCount > 0) {
+		Add(out, "           charges:");
+		for (int i = 0; i < c.chargeCount; ++i) {
+			Add(out, " %u/%u", c.charges[i] & 0xff, c.charges[i] >> 8);
+		}
+		Add(out, "\n");
+	}
+}
+
+// Lists stat entries that differ between the two copies of one list. Returns how many.
+int DiffList(std::string& out, const char* name, const StatEntry* a, int na, const StatEntry* b, int nb) {
+	if (na < 0 || nb < 0) {
+		Add(out, "    %s stats: could not be read (client %d, server %d)\n", name, na, nb);
+		return 0;
+	}
+	std::map<std::pair<uint32_t, uint16_t>, std::pair<int64_t, int64_t>> values; // missing = INT64_MIN
+	for (int i = 0; i < na; ++i) {
+		values[{ a[i].stat, a[i].layer }] = { a[i].value, INT64_MIN };
+	}
+	for (int i = 0; i < nb; ++i) {
+		auto it = values.find({ b[i].stat, b[i].layer });
+		if (it == values.end()) {
+			values[{ b[i].stat, b[i].layer }] = { INT64_MIN, b[i].value };
+		} else {
+			it->second.second = b[i].value;
+		}
+	}
+	int differ = 0;
+	for (const auto& [key, pair] : values) {
+		if (pair.first == pair.second) {
+			continue;
+		}
+		++differ;
+		const auto show = [](int64_t v) { return v == INT64_MIN ? std::string("missing") : std::to_string(v); };
+		Add(out, "    %s stat %u (layer %u): client %s, server %s\n", name, key.first, key.second, show(pair.first).c_str(), show(pair.second).c_str());
+	}
+	return differ;
+}
+
+bool SameCopy(const Copy& a, const Copy& b) {
+	if (a.durability != b.durability || a.maxDurability != b.maxDurability || a.quantity != b.quantity || a.maxQuantity != b.maxQuantity || a.hasDur != b.hasDur
+	    || a.durOn != b.durOn || a.hasQty != b.hasQty || a.chargeCount != b.chargeCount || a.flags != b.flags) {
+		return false;
+	}
+	for (int i = 0; i < a.chargeCount; ++i) {
+		if (a.charges[i] != b.charges[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void __cdecl PrintJob(const D2RL::PluginContext*, void*) noexcept {
+	Request* request = g_request;
+	std::string report, console;
+	Add(report, "Lag Finder %s - repair check, %s\n", kVersion, Stamp(Now(), true).c_str());
+	Add(report, "Both copies of every equipped item (client = what your game shows and prices, server = what the game checks the price against).\n");
+	Add(report, "Repair All is dropped when the two prices differ, so any difference below in durability, quantity, charges or stats can be the cause.\n\n");
+	int differing = 0, needClient = 0, needServer = 0;
+	std::string names;
+	for (int i = 0; i < request->count; ++i) {
+		Item& item = request->items[i];
+		Add(report, "%s: %s (id %u)%s\n", SlotName(item.bodyLocation), Code(item.code).c_str(), item.runtimeId,
+		    item.serverResult != 0 ? (" - server copy not read, result " + std::to_string(item.serverResult)).c_str() : "");
+		AddCopy(report, "client", item.client);
+		AddCopy(report, "server", item.server);
+		needClient += item.client.found && NeedsRepair(item.client);
+		needServer += item.server.found && NeedsRepair(item.server);
+		int diffs = 0;
+		if (item.client.found && item.server.found) {
+			diffs += SameCopy(item.client, item.server) ? 0 : 1;
+			diffs += DiffList(report, "own", item.client.base, item.client.baseCount, item.server.base, item.server.baseCount);
+			diffs += DiffList(report, "total", item.client.full, item.client.fullCount, item.server.full, item.server.fullCount);
+		} else {
+			diffs = 1;
+		}
+		if (diffs > 0) {
+			++differing;
+			Add(report, "    -> THE TWO COPIES DIFFER\n");
+			Add(names, "%s%s (%s)", names.empty() ? "" : ", ", Code(item.code).c_str(), SlotName(item.bodyLocation));
+		}
+		Add(report, "\n");
+	}
+	Add(console, "Lag Finder repair check: %d equipped items, %d need repair (client) / %d (server). ", request->count, needClient, needServer);
+	if (differing == 0) {
+		Add(console, "Client and server copies agree.");
+	} else {
+		Add(console, "%d differ: %s.", differing, names.c_str());
+	}
+	Add(console, " Details: lag-finder\\repair-check.txt");
+	Add(report, "%s\n", console.c_str());
+	SaveText(g_outDir + L"\\repair-check.txt", report, false);
+	LogF("%s", console.c_str());
+	g_ctx->WriteConsoleMessage(console.c_str());
+	delete request;
+	g_request = nullptr;
+	g_busy.store(false);
+}
+
+void __cdecl ReadServerItem(const D2RL::PluginContext*, void* nativeItem, void* userData) noexcept {
+	ReadCopy(nativeItem, static_cast<Item*>(userData)->server);
+}
+
+void __cdecl ServerJob(const D2RL::PluginContext* context, void*) noexcept {
+	Request* request = g_request;
+	for (int i = 0; i < request->count; ++i) {
+		Item& item        = request->items[i];
+		item.serverResult = static_cast<int>(g_items->editNativeItem(context, item.handle, ReadServerItem, &item));
+	}
+	if (g_threads->runOnUiThread(g_ctx, PrintJob, nullptr) != D2RL::Threads::Result::Success) {
+		LogF("repair check: could not get back to the UI thread");
+		delete request;
+		g_request = nullptr;
+		g_busy.store(false);
+	}
+}
+
+D2RL::Inventory::IterationAction __cdecl CollectItem(const D2RL::PluginContext*, const D2RL::Items::ItemInfo* info, void* userData) noexcept {
+	Request* request = static_cast<Request*>(userData);
+	if (info != nullptr && info->structSize >= D2RL::Items::ItemInfoRequiredSize && request->count < kMaxItems) {
+		Item& item        = request->items[request->count++];
+		item.handle       = info->handle;
+		item.runtimeId    = info->runtimeId;
+		item.code         = info->code;
+		item.bodyLocation = info->bodyLocation;
+	}
+	return D2RL::Inventory::IterationAction::Continue;
+}
+
+void Fail(const char* text) {
+	g_ctx->WriteConsoleMessage(text);
+	LogF("%s", text);
+	delete g_request;
+	g_request = nullptr;
+	g_busy.store(false);
+}
+
+void __cdecl ClientJob(const D2RL::PluginContext* context, void*) noexcept {
+	D2RL::PlayerHandle player = D2RL::InvalidPlayerHandle;
+	if (g_inventory->getLocalPlayer(context, &player) != D2RL::Inventory::Result::Success) {
+		Fail("Lag Finder repair check: no local player (are you in a game?)");
+		return;
+	}
+	Request*                          request = g_request;
+	const D2RL::Inventory::ItemFilter filter {
+		.structSize    = D2RL::Inventory::ItemFilterSize,
+		.flags         = 0,
+		.containerMask = D2RL::Items::ContainerBit(D2RL::Items::ItemContainer::Equipment),
+		.reserved      = 0,
+	};
+	static_cast<void>(g_inventory->forEachInventoryItem(context, player, &filter, CollectItem, request));
+	if (request->count == 0) {
+		Fail("Lag Finder repair check: no equipped items found");
+		return;
+	}
+	for (int i = 0; i < request->count; ++i) {
+		ReadCopy(reinterpret_cast<void*>(FindClientItem(request->items[i].runtimeId)), request->items[i].client);
+	}
+	if (g_threads->runOnGameThread(g_ctx, ServerJob, nullptr) != D2RL::Threads::Result::Success) {
+		Fail("Lag Finder repair check: the game thread did not take the job");
+	}
+}
+
+// From the console command. Returns the text to show at once.
+const char* Start() {
+	if (g_threads == nullptr) {
+		return "Lag Finder repair check: no thread service";
+	}
+	// the image's own header stamp (g_modules belongs to the watcher thread)
+	uint32_t ntAt = 0, stamp = 0;
+	if (!SafeReadBytes(g_exeBase + 0x3c, &ntAt, sizeof(ntAt)) || !SafeReadBytes(g_exeBase + ntAt + 8, &stamp, sizeof(stamp)) || stamp != kKnownImage) {
+		return "Lag Finder repair check: only works on the game image it was written for (6ab3782c)";
+	}
+	if (g_inventory == nullptr && (g_ctx->QueryService(&g_inventory) != D2RL::ServiceQueryResult::Success
+	                                  || !D2RL::HasInventoryServiceField(g_inventory, offsetof(D2RL::InventoryService, getLocalPlayer) + sizeof(void*)))) {
+		g_inventory = nullptr;
+		return "Lag Finder repair check: this D2RLoader has no inventory service";
+	}
+	if (g_items == nullptr && (g_ctx->QueryService(&g_items) != D2RL::ServiceQueryResult::Success
+	                              || !D2RL::HasItemServiceField(g_items, offsetof(D2RL::ItemService, editNativeItem) + sizeof(void*)))) {
+		g_items = nullptr;
+		return "Lag Finder repair check: this D2RLoader has no item service";
+	}
+	if (g_busy.exchange(true)) {
+		return "Lag Finder repair check: still running";
+	}
+	g_request = new Request();
+	if (g_threads->runOnUiThread(g_ctx, ClientJob, nullptr) != D2RL::Threads::Result::Success) {
+		delete g_request;
+		g_request = nullptr;
+		g_busy.store(false);
+		return "Lag Finder repair check: the UI thread did not take the job";
+	}
+	return "Lag Finder repair check: reading both copies of your equipped items...";
+}
+
+}

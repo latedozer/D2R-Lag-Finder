@@ -219,3 +219,20 @@ Lag Finder treats DLLs from both as plugins.
   module is named. Lag Finder only reads it.
 - Lag Finder's own log lines need no change for that plugin: they go through the loader's log
   call like every plugin's, so they are flushed in the background too.
+
+## 0.3.0 (2026-11-21): `lag repair`
+
+For "Repair All does nothing until I take an item off and put it back on".
+
+The game's server takes a Repair All only when the price your game sends is exactly the price
+the server works out itself; a different number (even 1 gold) and the request is dropped with no
+message. Each side adds the price up from its own copy of your equipped items, so the two copies
+of one item have drifted apart. Taking the item off and on makes the server send it again.
+
+When it happens, at the vendor or anywhere, type `lag repair` in the console (before touching
+your gear). Lag Finder reads both copies of every equipped item - durability, quantity, charges,
+flags and every stat - and says which items differ. The full list goes to
+`d2rloader\lag-finder\repair-check.txt`. It changes nothing; it only reads.
+
+Lag Finder now asks the loader for "native hooks", only because the call that reads an item's
+server copy needs it. It still hooks and patches nothing.

@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.2.1";
+constexpr const char* kVersion        = "0.3.0";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -1887,6 +1887,8 @@ void __cdecl OnMonsterDeath(const D2RL::PluginContext*, const D2RL::Lifecycle::M
 	g_deaths.fetch_add(1, std::memory_order_relaxed);
 }
 
+#include "repair_check.h"
+
 D2RL::ConsoleCommandResult __cdecl OnConsole(D2R::Game::Client*, const D2RL::ConsoleCommandContext* command, void*) noexcept {
 	std::string args = command != nullptr && command->args != nullptr ? std::string(command->args, command->argsLength) : "";
 	while (!args.empty() && (args.back() == ' ' || args.back() == '\r' || args.back() == '\n')) {
@@ -1930,12 +1932,14 @@ D2RL::ConsoleCommandResult __cdecl OnConsole(D2R::Game::Client*, const D2RL::Con
 		}
 		g_markRequest.store(true);
 		say("Lag Finder: marked this moment in spikes.log");
+	} else if (lower == "repair") {
+		say(repair::Start());
 	} else if (lower == "hooks") {
 		g_hookRequest.store(true);
 		say("Lag Finder: reading the game's code for hooks; the list goes to lag-finder\\hooks.txt");
 	} else {
 		say("lag            what was measured so far\nlag profile 30 sample for 30 s and write where the time goes\nlag mark text  note this moment in spikes.log\nlag hooks      "
-		    "list again where plugins hook the game");
+		    "list again where plugins hook the game\nlag repair     Repair All does nothing? compare both copies of your equipped items");
 		return D2RL::ConsoleCommandResult::InvalidArguments;
 	}
 	return D2RL::ConsoleCommandResult::Handled;
@@ -2036,7 +2040,9 @@ constexpr D2RL::PluginInfo kPluginInfo {
 	.version     = kVersion,
 	.author      = "Latedozer",
 	.description = "Finds what a lag spike was spent on: which plugin, which part of the game, graphics or disk.",
-	.flags       = D2RL::PluginFlags::Shared,
+	// NativeHooks only for ItemService::editNativeItem, which "lag repair" uses to READ the
+	// server copy of an item; Lag Finder still hooks and patches nothing.
+	.flags       = static_cast<D2RL::PluginFlags>(static_cast<uint32_t>(D2RL::PluginFlags::Shared) | static_cast<uint32_t>(D2RL::PluginFlags::NativeHooks)),
 	.reserved    = {},
 };
 
@@ -2059,7 +2065,7 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&D2RLoaderGetPluginInfo), &g_self);
 
 	LogF("Lag Finder %s loading (D2R %s, SDK %s)", kVersion, context->buildVersion != nullptr ? context->buildVersion : "?", D2RL_SDK_VERSION);
-	static_cast<void>(context->RegisterConsoleCommand("lag", OnConsole, "Lag Finder: what was measured; 'lag profile 30', 'lag mark', 'lag hooks'"));
+	static_cast<void>(context->RegisterConsoleCommand("lag", OnConsole, "Lag Finder: what was measured; 'lag profile 30', 'lag mark', 'lag hooks', 'lag repair'"));
 	g_cfg = LoadConfig();
 	if (!g_cfg.enabled) {
 		LogF("turned off in lag-finder.toml: nothing is measured");

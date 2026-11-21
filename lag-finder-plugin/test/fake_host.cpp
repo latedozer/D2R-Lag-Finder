@@ -524,7 +524,10 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	printf("plugin %s %s, flags %u\n", getInfo()->id, getInfo()->version, static_cast<unsigned>(getInfo()->flags));
-	Check((static_cast<uint32_t>(getInfo()->flags) & static_cast<uint32_t>(D2RL::PluginFlags::NativeHooks)) == 0, "the plugin does not ask for native hooks");
+	// 0.3.0: NativeHooks is asked for only so that "lag repair" may READ an item's server copy
+	// through ItemService::editNativeItem; the NoPatch* stubs above still fail any patch.
+	Check((static_cast<uint32_t>(getInfo()->flags) & static_cast<uint32_t>(D2RL::PluginFlags::Shared)) == static_cast<uint32_t>(D2RL::PluginFlags::Shared),
+	      "the plugin is a shared (client + server) plugin");
 	if (!load(&g_context)) Fail("D2RLoaderLoadPlugin returned false");
 	Check(g_frameCallbacks.size() == 1, "one per-frame callback registered");
 
