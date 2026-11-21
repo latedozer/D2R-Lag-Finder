@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.5.0";
+constexpr const char* kVersion        = "0.5.1";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -52,6 +52,7 @@ struct Config {
 	bool ignoreBackground = true;
 	bool unitCounts       = true;
 	bool repairTrace      = true;
+	bool repairLayerFix   = false;
 };
 
 const D2RL::PluginContext*      g_ctx      = nullptr;
@@ -2007,6 +2008,8 @@ Config LoadConfig() {
 			config.ignoreBackground = on;
 		} else if (key == "unit_counts") {
 			config.unitCounts = on;
+		} else if (key == "repair_layer_fix") {
+			config.repairLayerFix = on;
 		} else if (key == "repair_trace") {
 			config.repairTrace = on;
 		}
@@ -2168,6 +2171,9 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	}
 	if (g_cfg.repairTrace) {
 		LogF("%s", repair::trace::Start().c_str());
+	}
+	if (g_cfg.repairLayerFix) {
+		repair::trace::ApplyLayerFix();
 	}
 	LogF("active: stall = frame of %d ms or more; game update %d ms or more late; tracing %s; files in %s", g_cfg.spikeMs, g_cfg.tickSpikeMs,
 	     g_cfg.traceStalls ? "on" : "off (timing only)", Narrow(g_outDir.c_str()).c_str());

@@ -909,6 +909,7 @@ struct Event {
 	uint32_t itemId = 0, itemMode = 0;
 	int      stat = 0, value = 0, before = 0;
 	uint64_t extra = 0;  // layer, or "has a client" for sends
+	uint32_t layer32 = 0; // sends: the layer argument as all 32 bits (the game writes only 16 at 0x441c4b)
 	uint64_t caller = 0; // return address
 	uint8_t  raw[32] = {}; // receive: the first bytes the second argument points at
 	bool     hasRaw = false;
@@ -955,7 +956,7 @@ void LfLogImpl(int index, const uint64_t* frame) {
 			return;
 		}
 	} else if (kind == kSend || kind == kAssignSend) {
-		if (!StatOfInterest(r9)) {
+		if (!StatOfInterest(r9) && static_cast<uint32_t>(r9) != 204) { // sends: charges too
 			return;
 		}
 	} else if (kind == kAnyArgs) {
@@ -989,7 +990,8 @@ void LfLogImpl(int index, const uint64_t* frame) {
 	} else if (kind == kSend && EquippedItem(rdx, &e.itemId, &e.itemMode)) {
 		e.stat  = static_cast<int>(static_cast<uint32_t>(r9));
 		e.value = static_cast<int>(static_cast<uint32_t>(frame[9]));
-		e.extra = (rcx != 0 ? 1ull << 32 : 0) | (frame[10] & 0xffff);
+		e.extra   = (rcx != 0 ? 1ull << 32 : 0) | (frame[10] & 0xffff);
+		e.layer32 = static_cast<uint32_t>(frame[10]);
 		keep    = true;
 	} else if (kind == kAssignSend && EquippedItem(rcx, &e.itemId, &e.itemMode)) {
 		e.stat  = static_cast<int>(static_cast<uint32_t>(r9));
@@ -1102,7 +1104,8 @@ std::string EventLine(const Event& e) {
 		if (kind == kSetUnit || kind == kSetList) {
 			Add(line, " (was %d) layer %llu", e.before, static_cast<unsigned long long>(e.extra & 0xffff));
 		} else if (kind == kSend) {
-			Add(line, " layer %llu, client %s", static_cast<unsigned long long>(e.extra & 0xffff), (e.extra >> 32) != 0 ? "yes" : "NONE");
+			Add(line, " layer %llu (as 32 bits 0x%08x%s), client %s", static_cast<unsigned long long>(e.extra & 0xffff), e.layer32,
+			    (e.layer32 >> 16) != 0 ? " - UPPER HALF NOT ZERO" : "", (e.extra >> 32) != 0 ? "yes" : "NONE");
 		} else if (kind == kAssignSend) {
 			Add(line, " client %s", (e.extra >> 32) != 0 ? "yes" : "NONE");
 		}
@@ -1196,6 +1199,26 @@ void InstallNet() {
 	SaveText(g_eventFile, opening, true);
 	g_netOn.store(ok > 0);
 	LogF("repair trace: watching %d of %d D2RLoader stat functions%s%s", ok, kWatchCount, failed.empty() ? "" : "; not watched: ", failed.c_str());
+}
+
+// ---- the experiment: write the wear send's layer as 32 bits ----
+// 0x441b10's usual path (durability still above 0) writes the send's layer argument with
+// `mov WORD PTR [rsp+0x28],si` (66 89 74 24 28), leaving the upper 16 bits as whatever was on
+// the stack; the repair path and the other sends write all 32 bits. esi is 0 there (xor esi,esi
+// at 0x441c46), so `mov DWORD PTR [rsp+0x28],esi; nop` (89 74 24 28 90) stores the same layer 0
+// cleanly. Only with repair_layer_fix = true; off by default.
+constexpr uint64_t kLayerStoreRva = 0x441c4b;
+constexpr uint8_t  kLayerStoreOld[] = { 0x66, 0x89, 0x74, 0x24, 0x28 };
+constexpr uint8_t  kLayerStoreNew[] = { 0x89, 0x74, 0x24, 0x28, 0x90 };
+
+void ApplyLayerFix() {
+	const D2RL::PluginApi*   api   = g_ctx->GetApi();
+	const D2RL::PatchBytesFn patch = api != nullptr ? D2RL::ApiPatchBytes(api) : nullptr;
+	if (patch == nullptr || !patch(g_ctx, kLayerStoreRva, kLayerStoreOld, sizeof(kLayerStoreOld), kLayerStoreNew, sizeof(kLayerStoreNew))) {
+		LogF("repair layer fix: NOT applied (0x441c4b is not the expected code, or patches are refused)");
+		return;
+	}
+	LogF("repair layer fix: applied - weapon/armour wear now sends its layer as 32 bits (0x441c4b)");
 }
 
 // At load; returns what to log.

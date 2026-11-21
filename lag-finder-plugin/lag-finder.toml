@@ -55,3 +55,8 @@ unit_counts = true
 # game receives, goes to repair-events.log. Only works on the game version it was written
 # for. false = no trace and nothing watched.
 repair_trace = true
+
+# Experiment for the same problem: the game's weapon/armour wear code writes one value it
+# hands to D2RLoader (the stat layer) only half, and those updates never reach your game.
+# true = that one instruction writes it whole (same value, 0). Off unless you turn it on.
+repair_layer_fix = false
