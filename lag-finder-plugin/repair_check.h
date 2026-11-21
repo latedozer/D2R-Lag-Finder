@@ -1211,14 +1211,28 @@ constexpr uint64_t kLayerStoreRva = 0x441c4b;
 constexpr uint8_t  kLayerStoreOld[] = { 0x66, 0x89, 0x74, 0x24, 0x28 };
 constexpr uint8_t  kLayerStoreNew[] = { 0x89, 0x74, 0x24, 0x28, 0x90 };
 
+// The same store for charges used (0x436860 area, send at 0x4369de with stat 204): the layer is
+// the skill (bp) and the slot was just filled with a pointer (0x436984), so its upper half is
+// never zero. ebp = movsx of the 16-bit skill id (0x33e080 -> mov ebp,eax at 0x4368e8); after
+// that only bp is changed, so for every real skill (0..32767) ebp's upper half is 0 and
+// `mov DWORD PTR [rsp+0x28],ebp; nop` (89 6c 24 28 90) stores the 16-bit layer zero-extended.
+constexpr uint64_t kChargeStoreRva   = 0x4369c9;
+constexpr uint8_t  kChargeStoreOld[] = { 0x66, 0x89, 0x6c, 0x24, 0x28 };
+constexpr uint8_t  kChargeStoreNew[] = { 0x89, 0x6c, 0x24, 0x28, 0x90 };
+
 void ApplyLayerFix() {
 	const D2RL::PluginApi*   api   = g_ctx->GetApi();
 	const D2RL::PatchBytesFn patch = api != nullptr ? D2RL::ApiPatchBytes(api) : nullptr;
 	if (patch == nullptr || !patch(g_ctx, kLayerStoreRva, kLayerStoreOld, sizeof(kLayerStoreOld), kLayerStoreNew, sizeof(kLayerStoreNew))) {
 		LogF("repair layer fix: NOT applied (0x441c4b is not the expected code, or patches are refused)");
-		return;
+	} else {
+		LogF("repair layer fix: applied - weapon/armour wear now sends its layer as 32 bits (0x441c4b)");
 	}
-	LogF("repair layer fix: applied - weapon/armour wear now sends its layer as 32 bits (0x441c4b)");
+	if (patch == nullptr || !patch(g_ctx, kChargeStoreRva, kChargeStoreOld, sizeof(kChargeStoreOld), kChargeStoreNew, sizeof(kChargeStoreNew))) {
+		LogF("repair layer fix: charges NOT fixed (0x4369c9 is not the expected code, or patches are refused)");
+	} else {
+		LogF("repair layer fix: applied - charges used now send their layer as 32 bits (0x4369c9)");
+	}
 }
 
 // At load; returns what to log.
