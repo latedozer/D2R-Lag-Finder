@@ -24,6 +24,8 @@ constexpr uint64_t kDurOn        = 0x373540; // (item) -> durability not switche
 constexpr uint64_t kHasQty       = 0x3807b0; // (item) -> uses quantity
 constexpr uint64_t kItemData     = 0x34a500; // (item) -> item data (+0x18 flags)
 constexpr int      kMaxStats     = 512;
+// item flag bits that only one side keeps (seen 2026-11-21: client 0x1, server 0x80000 on every item)
+constexpr uint32_t kSideFlags    = 0x00080001;
 constexpr int      kMaxItems     = 16;
 constexpr int      kMaxCharges   = 16;
 
@@ -234,7 +236,7 @@ int DiffList(std::string& out, const char* name, const StatEntry* a, int na, con
 
 bool SameCopy(const Copy& a, const Copy& b) {
 	if (a.durability != b.durability || a.maxDurability != b.maxDurability || a.quantity != b.quantity || a.maxQuantity != b.maxQuantity || a.hasDur != b.hasDur
-	    || a.durOn != b.durOn || a.hasQty != b.hasQty || a.chargeCount != b.chargeCount || a.flags != b.flags) {
+	    || a.durOn != b.durOn || a.hasQty != b.hasQty || a.chargeCount != b.chargeCount || (a.flags & ~kSideFlags) != (b.flags & ~kSideFlags)) {
 		return false;
 	}
 	for (int i = 0; i < a.chargeCount; ++i) {
