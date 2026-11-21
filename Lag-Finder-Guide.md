@@ -249,3 +249,23 @@ it writes to `d2rloader\lag-finder\repair-trace.log`: the item, where you were, 
 changes on each side with the time and what your character was doing (attacking, getting hit,
 casting). Then it writes a line again when they agree (for example after you re-equip).
 Turn it off with `repair_trace = false` in lag-finder.toml. It reads only.
+
+## 0.4.1 and 0.5.0 (2026-11-21): the wide net
+
+The first trace (11:44) showed the server lowering the scepter twice after a repair while the
+client heard neither. To see where those changes go:
+
+- 0.4.1 watches the game's weapon wear routine (0x441b10): each durability point it takes, and
+  whether the character had a client to send it to.
+- 0.5.0 watches D2RLoader's own stat functions, which replaced the game's: set and add a stat
+  (unit and list), the item-stat sends, the client's item-stat packet receive, and the server
+  and client "stat changed" callbacks. Each is a pointer in the game image that now leads
+  through a small stub of Lag Finder's to the same D2RLoader function, with every register
+  unchanged. Every durability (stat 72) or quantity (stat 70) change of an equipped item, on
+  either side, is written to `d2rloader\lag-finder\repair-events.log` with the time, the side
+  (server = game thread, client = frame thread), the value before, and the code address that
+  called. Every item stat packet the client receives is written too (raw bytes).
+- A mismatch entry in repair-trace.log now ends with the wear routine's calls and the last 40
+  stat calls for that item.
+
+`repair_trace = false` turns all of it off, the watching included.

@@ -24,6 +24,15 @@ else
 	echo "  skipped: no image dump at $DUMP"
 fi
 
+note "repair trace logging stub (wine)"
+if command -v wine >/dev/null && command -v x86_64-w64-mingw32-g++ >/dev/null; then
+	mkdir -p build
+	x86_64-w64-mingw32-g++ -std=c++20 -O2 -static -o build/stub_test.exe test/stub_test.cpp || bad "stub test build"
+	WINEDEBUG=-all wine build/stub_test.exe || bad "stub test"
+else
+	echo "  skipped: needs wine and mingw"
+fi
+
 note "the DLL in a stand-in loader (wine)"
 if command -v wine >/dev/null && command -v x86_64-w64-mingw32-g++ >/dev/null && [ -f build/d2rl-lag-finder.dll ]; then
 	SDK=""

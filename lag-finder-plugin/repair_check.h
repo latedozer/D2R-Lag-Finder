@@ -620,7 +620,9 @@ void AddHistory(std::string& out, const char* name, const Side& side) {
 	}
 }
 
-void AddWears(std::string& out, uint32_t id); // below, with the hook
+void AddWears(std::string& out, uint32_t id);  // below, with the hook
+void AddEvents(std::string& out, uint32_t id); // below, with the wide net
+void DrainEvents();
 
 // Under g_traceLock, after a server read.
 void Compare(int64_t now) {
@@ -643,6 +645,7 @@ void Compare(int64_t now) {
 			AddHistory(out, "server", t.server);
 			AddHistory(out, "client", t.client);
 			AddWears(out, t.id);
+			AddEvents(out, t.id);
 			Add(out, "\n");
 			SaveText(g_file, out, true);
 			LogF("repair trace: %s (%s) - server %s, client %s; written to repair-trace.log", Code(t.code).c_str(), SlotName(t.slot), Show(t.server.now).c_str(),
@@ -782,6 +785,7 @@ void FrameStep(int64_t now) {
 		return;
 	}
 	g_nextAt = now + Ticks(kEveryMs);
+	DrainEvents();
 	if (g_queued.exchange(true)) {
 		return;
 	}
@@ -872,6 +876,328 @@ void InstallWearHook() {
 	LogF("repair trace: watching the weapon wear routine (0x441b10)");
 }
 
+// ---- the wide net: D2RLoader's own stat functions, watched ----
+//
+// D2RLoader replaced the game's stat functions with stubs `jmp [slot]` into D2RCore.dll. Each
+// slot below is pointed at a small stub of ours that records the call and jumps on to D2RCore
+// with every register as it was, so it works whatever the function's arguments are. The
+// filter is cheap (a stat id of 70 or 72 first, then "is this an equipped item"), so the many
+// other stat changes pass straight through. Events go to lag-finder\repair-events.log.
+struct Watch {
+	uint64_t    slot;  // RVA of the pointer slot in the game image
+	const char* name;  // D2RCore's export name
+	int         kind;  // how to read the arguments
+};
+enum Kind { kSetUnit, kSetList, kAnyArgs, kSend, kAssignSend, kReceive };
+constexpr Watch kWatches[] = {
+	{ 0x3e2a248, "SetWideUnitStat", kSetUnit },                  // stub 0x2f7d10 (unit, stat, value, layer)
+	{ 0x3e2a250, "AddWideUnitStat", kSetUnit },                  // stub 0x2f34f0 (unit, stat, delta, layer)
+	{ 0x3e2a230, "SetWideListStat", kSetList },                  // stubs 0x2f3030 / 0x2f7c00 (list, stat, value, layer)
+	{ 0x3e2a238, "SetWideListStatFromSource", kAnyArgs },        // stub 0x2f7c20
+	{ 0x3e2a1b8, "SendWideItemStatUpdate", kSend },              // stub 0x47a190 (client, item, flag, stat, value, layer)
+	{ 0x3e2a1c0, "AssignAndSendWideItemStatUpdate", kAssignSend }, // stub 0x43eb30 (item, client, flag, stat, value, ...)
+	{ 0x3e2a1d0, "ReceiveWideItemStatPacket", kReceive },        // stub 0x12c8d0 (client side)
+	{ 0x3e2a3f0, "OnWideServerStatChanged", kAnyArgs },          // stub 0x46fdd0
+	{ 0x3e2a3e0, "OnWideClientStatChanged", kAnyArgs },          // stub 0xfd1c0
+};
+constexpr int kWatchCount = static_cast<int>(sizeof(kWatches) / sizeof(kWatches[0]));
+
+struct Event {
+	int64_t  at = 0;
+	uint32_t tid = 0;
+	int      watch = 0;
+	uint32_t itemId = 0, itemMode = 0;
+	int      stat = 0, value = 0, before = 0;
+	uint64_t extra = 0;  // layer, or "has a client" for sends
+	uint64_t caller = 0; // return address
+	uint8_t  raw[32] = {}; // receive: the first bytes the second argument points at
+	bool     hasRaw = false;
+};
+constexpr int     kEvents   = 4096;
+Event             g_events[kEvents]; // under g_traceLock
+uint32_t          g_eventNext = 0, g_eventDrained = 0;
+std::atomic<int>  g_eventLines { 0 };
+std::wstring      g_eventFile;
+std::atomic<bool> g_netOn { false };
+thread_local bool g_inLog = false;
+
+uint64_t LfOrig[16] asm("lf_orig") __attribute__((used)) = {};
+
+// unit -> true when it is an item in mode 1 (equipped, player or mercenary)
+bool EquippedItem(uint64_t unit, uint32_t* id, uint32_t* mode) {
+	if (unit < 0x10000 || (unit & 7) != 0) {
+		return false;
+	}
+	uint32_t header[4] = {};
+	if (!SafeReadBytes(unit, header, sizeof(header)) || header[0] != 4) {
+		return false;
+	}
+	*id   = header[2];
+	*mode = header[3];
+	return header[3] == 1;
+}
+
+bool StatOfInterest(uint64_t value) {
+	const uint32_t low = static_cast<uint32_t>(value);
+	return low == 72 || low == 70;
+}
+
+// frame: [0] r9, [1] r8, [2] rdx, [3] rcx, [4] return address, [9] 5th argument, [10] 6th.
+void LfLogImpl(int index, const uint64_t* frame) {
+	if (index < 0 || index >= kWatchCount || !g_netOn.load(std::memory_order_relaxed)) {
+		return;
+	}
+	const uint64_t rcx = frame[3], rdx = frame[2], r8 = frame[1], r9 = frame[0];
+	const int      kind = kWatches[index].kind;
+	// cheap first test: no 70/72 among the arguments = not ours
+	if (kind == kSetUnit || kind == kSetList) {
+		if (!StatOfInterest(rdx)) {
+			return;
+		}
+	} else if (kind == kSend || kind == kAssignSend) {
+		if (!StatOfInterest(r9)) {
+			return;
+		}
+	} else if (kind == kAnyArgs) {
+		if (!StatOfInterest(rdx) && !StatOfInterest(r8) && !StatOfInterest(r9)) {
+			return;
+		}
+	}
+	if (g_inLog) {
+		return; // a stat call made by this logger itself
+	}
+	g_inLog = true;
+	Event e;
+	e.watch  = index;
+	e.caller = frame[4];
+	bool keep = false;
+	if (kind == kSetUnit && EquippedItem(rcx, &e.itemId, &e.itemMode)) {
+		e.stat   = static_cast<int>(static_cast<uint32_t>(rdx));
+		e.value  = static_cast<int>(static_cast<uint32_t>(r8));
+		e.extra  = r9 & 0xffff;
+		e.before = At<GetStatFn>(kGetStat)(reinterpret_cast<void*>(rcx), e.stat, 0);
+		keep     = true;
+	} else if (kind == kSetList) {
+		uint64_t owner = 0;
+		if (rcx > 0x10000 && SafeReadBytes(rcx + 0xa0, &owner, sizeof(owner)) && EquippedItem(owner, &e.itemId, &e.itemMode)) {
+			e.stat   = static_cast<int>(static_cast<uint32_t>(rdx));
+			e.value  = static_cast<int>(static_cast<uint32_t>(r8));
+			e.extra  = r9 & 0xffff;
+			e.before = At<GetStatFn>(kGetStat)(reinterpret_cast<void*>(owner), e.stat, 0);
+			keep     = true;
+		}
+	} else if (kind == kSend && EquippedItem(rdx, &e.itemId, &e.itemMode)) {
+		e.stat  = static_cast<int>(static_cast<uint32_t>(r9));
+		e.value = static_cast<int>(static_cast<uint32_t>(frame[9]));
+		e.extra = (rcx != 0 ? 1ull << 32 : 0) | (frame[10] & 0xffff);
+		keep    = true;
+	} else if (kind == kAssignSend && EquippedItem(rcx, &e.itemId, &e.itemMode)) {
+		e.stat  = static_cast<int>(static_cast<uint32_t>(r9));
+		e.value = static_cast<int>(static_cast<uint32_t>(frame[9]));
+		e.extra = rdx != 0 ? 1ull << 32 : 0;
+		keep    = true;
+	} else if (kind == kAnyArgs) {
+		const uint64_t args[4] = { rcx, rdx, r8, r9 };
+		for (int a = 0; a < 4 && !keep; ++a) {
+			if (!EquippedItem(args[a], &e.itemId, &e.itemMode)) {
+				continue;
+			}
+			for (int b = a + 1; b < 4; ++b) {
+				if (StatOfInterest(args[b])) {
+					e.stat  = static_cast<int>(static_cast<uint32_t>(args[b]));
+					e.value = b + 1 < 4 ? static_cast<int>(static_cast<uint32_t>(args[b + 1])) : static_cast<int>(static_cast<uint32_t>(frame[9]));
+					keep    = true;
+					break;
+				}
+			}
+		}
+	} else if (kind == kReceive) {
+		// every item stat packet the client gets; the layout is D2RLoader's, so it is kept raw
+		e.extra  = rcx;
+		e.hasRaw = rdx > 0x10000 && SafeReadBytes(rdx, e.raw, sizeof(e.raw));
+		keep     = true;
+	}
+	if (keep) {
+		e.at  = Now();
+		e.tid = GetCurrentThreadId();
+		const TraceLocked lock;
+		g_events[g_eventNext % kEvents] = e;
+		++g_eventNext;
+	}
+	g_inLog = false;
+}
+
+extern "C" void LfLog(int index, const uint64_t* frame) asm("lf_log") __attribute__((used));
+void LfLog(int index, const uint64_t* frame) {
+	LfLogImpl(index, frame);
+}
+
+#define LF_STUB(N)                                                                                         \
+	".globl lf_stub" #N "\n"                                                                               \
+	"lf_stub" #N ":\n"                                                                                     \
+	"  push rcx\n  push rdx\n  push r8\n  push r9\n"                                                       \
+	"  sub rsp, 0x68\n"                                                                                    \
+	"  movdqu [rsp+0x20], xmm0\n  movdqu [rsp+0x30], xmm1\n  movdqu [rsp+0x40], xmm2\n  movdqu [rsp+0x50], xmm3\n" \
+	"  mov ecx, " #N "\n"                                                                                  \
+	"  lea rdx, [rsp+0x68]\n"                                                                              \
+	"  call lf_log\n"                                                                                      \
+	"  movdqu xmm0, [rsp+0x20]\n  movdqu xmm1, [rsp+0x30]\n  movdqu xmm2, [rsp+0x40]\n  movdqu xmm3, [rsp+0x50]\n" \
+	"  add rsp, 0x68\n"                                                                                    \
+	"  pop r9\n  pop r8\n  pop rdx\n  pop rcx\n"                                                           \
+	"  jmp qword ptr [rip + lf_orig + " #N "*8]\n"
+
+asm(".intel_syntax noprefix\n"
+    ".text\n"
+    LF_STUB(0) LF_STUB(1) LF_STUB(2) LF_STUB(3) LF_STUB(4) LF_STUB(5) LF_STUB(6) LF_STUB(7) LF_STUB(8)
+    ".att_syntax prefix\n");
+
+extern "C" void LfStub0() asm("lf_stub0");
+extern "C" void LfStub1() asm("lf_stub1");
+extern "C" void LfStub2() asm("lf_stub2");
+extern "C" void LfStub3() asm("lf_stub3");
+extern "C" void LfStub4() asm("lf_stub4");
+extern "C" void LfStub5() asm("lf_stub5");
+extern "C" void LfStub6() asm("lf_stub6");
+extern "C" void LfStub7() asm("lf_stub7");
+extern "C" void LfStub8() asm("lf_stub8");
+void (*const kStubs[])() = { LfStub0, LfStub1, LfStub2, LfStub3, LfStub4, LfStub5, LfStub6, LfStub7, LfStub8 };
+static_assert(sizeof(kStubs) / sizeof(kStubs[0]) == kWatchCount);
+
+const char* ThreadSide(uint32_t tid) {
+	if (tid == g_tickTid.load(std::memory_order_relaxed)) {
+		return "server";
+	}
+	if (tid == g_frameTid.load(std::memory_order_relaxed)) {
+		return "client";
+	}
+	return "other ";
+}
+
+std::string Where(uint64_t address) {
+	char text[48];
+	if (address >= g_exeBase && address < g_exeBase + 0x4000000) {
+		snprintf(text, sizeof(text), "game+0x%llx", static_cast<unsigned long long>(address - g_exeBase));
+	} else if (address >= 0xc0de5000000ull && address < 0xc0de5000000ull + 0x2000000) {
+		snprintf(text, sizeof(text), "D2RCore+0x%llx", static_cast<unsigned long long>(address - 0xc0de5000000ull));
+	} else {
+		snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
+	}
+	return text;
+}
+
+std::string EventLine(const Event& e) {
+	std::string line;
+	Add(line, "%s %s %-32s", Stamp(e.at, false).c_str(), ThreadSide(e.tid), kWatches[e.watch].name);
+	const int kind = kWatches[e.watch].kind;
+	if (kind == kReceive) {
+		Add(line, " client 0x%llx", static_cast<unsigned long long>(e.extra));
+		if (e.hasRaw) {
+			line += " bytes";
+			for (uint8_t b : e.raw) {
+				Add(line, " %02x", b);
+			}
+		}
+	} else {
+		Add(line, " item %u stat %d value %d", e.itemId, e.stat, e.value);
+		if (kind == kSetUnit || kind == kSetList) {
+			Add(line, " (was %d) layer %llu", e.before, static_cast<unsigned long long>(e.extra & 0xffff));
+		} else if (kind == kSend) {
+			Add(line, " layer %llu, client %s", static_cast<unsigned long long>(e.extra & 0xffff), (e.extra >> 32) != 0 ? "yes" : "NONE");
+		} else if (kind == kAssignSend) {
+			Add(line, " client %s", (e.extra >> 32) != 0 ? "yes" : "NONE");
+		}
+	}
+	Add(line, "  from %s\n", Where(e.caller).c_str());
+	return line;
+}
+
+// Frame thread: the new events to the file (never from inside a hook).
+void DrainEvents() {
+	if (!g_netOn.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::string out;
+	{
+		const TraceLocked lock;
+		if (g_eventNext - g_eventDrained > kEvents) {
+			Add(out, "  (%u events were dropped: more than %d between two looks)\n", g_eventNext - g_eventDrained - kEvents, kEvents);
+			g_eventDrained = g_eventNext - kEvents;
+		}
+		for (; g_eventDrained != g_eventNext; ++g_eventDrained) {
+			if (g_eventLines.load() >= 100000) {
+				g_eventDrained = g_eventNext;
+				break;
+			}
+			out += EventLine(g_events[g_eventDrained % kEvents]);
+			g_eventLines.fetch_add(1);
+		}
+	}
+	if (!out.empty()) {
+		SaveText(g_eventFile, out, true);
+	}
+}
+
+// Under g_traceLock: the last events for one item, for a mismatch report.
+void AddEvents(std::string& out, uint32_t id) {
+	if (!g_netOn.load()) {
+		return;
+	}
+	std::vector<const Event*> mine;
+	const uint32_t first = g_eventNext > kEvents ? g_eventNext - kEvents : 0;
+	for (uint32_t i = first; i != g_eventNext; ++i) {
+		const Event& e = g_events[i % kEvents];
+		if (e.itemId == id && kWatches[e.watch].kind != kReceive) {
+			mine.push_back(&e);
+		}
+	}
+	const size_t from = mine.size() > 40 ? mine.size() - 40 : 0;
+	Add(out, "  D2RLoader stat calls for this item (last %zu of %zu kept):\n", mine.size() - from, mine.size());
+	for (size_t i = from; i < mine.size(); ++i) {
+		out += "    " + EventLine(*mine[i]);
+	}
+	// the client's packets around the moment the copies parted
+	int receives = 0;
+	for (uint32_t i = first; i != g_eventNext; ++i) {
+		receives += kWatches[g_events[i % kEvents].watch].kind == kReceive;
+	}
+	Add(out, "  item stat packets the client received (all items): %d kept, see repair-events.log\n", receives);
+}
+
+void InstallNet() {
+	int ok = 0;
+	std::string failed;
+	const D2RL::PluginApi*   api   = g_ctx->GetApi();
+	const D2RL::PatchWriteFn write = api != nullptr ? D2RL::ApiPatchWrite(api) : nullptr;
+	if (write == nullptr) {
+		LogF("repair trace: no patch writes in this loader; D2RLoader's stat functions are not watched");
+		return;
+	}
+	for (int i = 0; i < kWatchCount; ++i) {
+		uint64_t current = 0;
+		if (!SafeReadBytes(g_exeBase + kWatches[i].slot, &current, sizeof(current)) || current == 0) {
+			failed += std::string(failed.empty() ? "" : ", ") + kWatches[i].name;
+			continue;
+		}
+		LfOrig[i]             = current;
+		const uint64_t target = reinterpret_cast<uint64_t>(kStubs[i]);
+		if (!write(g_ctx, kWatches[i].slot, &current, sizeof(current), target, sizeof(target))) {
+			LfOrig[i] = 0;
+			failed += std::string(failed.empty() ? "" : ", ") + kWatches[i].name;
+			continue;
+		}
+		++ok;
+	}
+	g_eventFile = g_outDir + L"\\repair-events.log";
+	std::string opening;
+	Add(opening, "======== Lag Finder %s repair events, session started %s ========\n"
+	             "Durability (stat 72) and quantity (stat 70) of equipped items, every call into D2RLoader's stat code that touches them;\n"
+	             "server = the game thread, client = the frame thread. Plus every item stat packet the client receives.\n\n",
+	    kVersion, Stamp(Now(), true).c_str());
+	SaveText(g_eventFile, opening, true);
+	g_netOn.store(ok > 0);
+	LogF("repair trace: watching %d of %d D2RLoader stat functions%s%s", ok, kWatchCount, failed.empty() ? "" : "; not watched: ", failed.c_str());
+}
+
 // At load; returns what to log.
 std::string Start() {
 	if (g_threads == nullptr) {
@@ -896,6 +1222,7 @@ std::string Start() {
 	Add(opening, "======== Lag Finder %s repair trace, session started %s ========\n\n", kVersion, Stamp(Now(), true).c_str());
 	SaveText(g_file, opening, true);
 	InstallWearHook();
+	InstallNet();
 	g_on.store(true);
 	return "repair trace: on (equipped items compared about 12 times a second; disagreements go to repair-trace.log)";
 }
