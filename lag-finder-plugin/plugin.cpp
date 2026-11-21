@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.3.2";
+constexpr const char* kVersion        = "0.4.0";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -51,6 +51,7 @@ struct Config {
 	bool hookMap          = true;
 	bool ignoreBackground = true;
 	bool unitCounts       = true;
+	bool repairTrace      = true;
 };
 
 const D2RL::PluginContext*      g_ctx      = nullptr;
@@ -337,8 +338,13 @@ void __cdecl OnGameBeat(const D2RL::PluginContext*, void*) noexcept {
 void HookOwnerStep();
 std::atomic<int> g_hookStage { 0 }; // 0 idle, 1 the frame thread asks the loader about owners, 2 asked, 3 written
 
+namespace repair::trace {
+void FrameStep(int64_t now); // repair_check.h
+}
+
 void __cdecl OnFrame(const D2RL::PluginContext*, const D2RL::Overlay::Frame*, void*) noexcept {
 	const int64_t now  = Now();
+	repair::trace::FrameStep(now);
 	const int64_t last = g_frameStamp.exchange(now);
 	g_frameTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
 	if (last != 0) {
@@ -2001,6 +2007,8 @@ Config LoadConfig() {
 			config.ignoreBackground = on;
 		} else if (key == "unit_counts") {
 			config.unitCounts = on;
+		} else if (key == "repair_trace") {
+			config.repairTrace = on;
 		}
 	}
 	return config;
@@ -2156,6 +2164,9 @@ D2RL_PLUGIN_EXPORT auto D2RLoaderLoadPlugin(const D2RL::PluginContext* context) 
 	if (g_watcher == nullptr) {
 		LogF("could not start the watcher thread (error %lu): Lag Finder stays idle", GetLastError());
 		return true;
+	}
+	if (g_cfg.repairTrace) {
+		LogF("%s", repair::trace::Start().c_str());
 	}
 	LogF("active: stall = frame of %d ms or more; game update %d ms or more late; tracing %s; files in %s", g_cfg.spikeMs, g_cfg.tickSpikeMs,
 	     g_cfg.traceStalls ? "on" : "off (timing only)", Narrow(g_outDir.c_str()).c_str());

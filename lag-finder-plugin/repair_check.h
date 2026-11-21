@@ -436,4 +436,384 @@ const char* Start() {
 	return "Lag Finder repair check: reading both copies of your equipped items...";
 }
 
+// ---- repair trace -------------------------------------------------------------------------
+//
+// About 12 times a second: durability, quantity and charges of every equipped item, on the
+// client copy (UI thread) and the server copy (game thread). Each side keeps its last changes
+// with a time stamp and what the character was doing. When the two copies disagree for more
+// than 2 s, the histories go to lag-finder\repair-trace.log - the moment a server change never
+// reached the client, and what was going on then. A second entry says when they agree again.
+// Reads only, like "lag repair".
+namespace trace {
+
+constexpr int    kItems      = 16;
+constexpr int    kHistory    = 24;
+constexpr double kEveryMs    = 80.0;
+constexpr double kMismatchMs = 2000.0;
+
+struct Values {
+	int      durability = 0, maxDurability = 0, quantity = 0;
+	int      chargeCount = 0;
+	uint32_t charges[4] = {};
+	bool     operator==(const Values& o) const {
+        if (durability != o.durability || maxDurability != o.maxDurability || quantity != o.quantity || chargeCount != o.chargeCount) {
+            return false;
+        }
+        for (int i = 0; i < chargeCount; ++i) {
+            if (charges[i] != o.charges[i]) {
+                return false;
+            }
+        }
+        return true;
+	}
+};
+
+struct Change {
+	int64_t  at = 0;
+	Values   before, after;
+	uint32_t playerMode = 0xffffffffu;
+};
+
+struct Side {
+	bool   seen = false;
+	Values now;
+	Change history[kHistory];
+	int    next = 0, count = 0;
+};
+
+struct Tracked {
+	uint32_t id = 0, code = 0;
+	int32_t  slot = -1;
+	bool     used = false, equippedClient = false, equippedServer = false;
+	Side     client, server;
+	int64_t  differSince = 0;
+	bool     reported    = false;
+};
+
+// Its own lock: never g_lock, which the watcher thread uses around threads it pauses.
+struct TraceLock {
+	CRITICAL_SECTION section;
+	TraceLock() { InitializeCriticalSection(&section); }
+};
+TraceLock g_traceLock;
+struct TraceLocked {
+	TraceLocked() { EnterCriticalSection(&g_traceLock.section); }
+	~TraceLocked() { LeaveCriticalSection(&g_traceLock.section); }
+};
+
+Tracked           g_tracked[kItems]; // under g_traceLock
+std::atomic<bool> g_on { false };
+std::atomic<bool> g_queued { false };
+int64_t           g_nextAt  = 0; // frame thread only
+int               g_reports = 0; // under g_traceLock
+std::wstring      g_file;
+
+// What the client's copy of the player is doing (unit mode). Single player: the client table
+// holds one player.
+uint32_t ClientPlayerMode() {
+	uintptr_t buckets[128] = {};
+	if (!SafeReadBytes(g_exeBase + kClientUnits, buckets, sizeof(buckets))) {
+		return 0xffffffffu;
+	}
+	for (uintptr_t unit : buckets) {
+		uint32_t header[4] = {};
+		if (unit != 0 && SafeReadBytes(unit, header, sizeof(header)) && header[0] == 0) {
+			return header[3];
+		}
+	}
+	return 0xffffffffu;
+}
+
+const char* ModeName(uint32_t mode) {
+	static const char* names[] = { "dead", "standing", "walking", "running", "getting hit", "standing in town", "walking in town", "attacking (1)", "attacking (2)", "blocking",
+		                           "casting", "throwing", "kicking", "skill 1", "skill 2", "skill 3", "skill 4", "dead", "sequence", "knocked back" };
+	return mode < sizeof(names) / sizeof(names[0]) ? names[mode] : "?";
+}
+
+void LightRead(void* unit, Values& v) {
+	v               = Values {};
+	v.durability    = At<GetStatFn>(kGetStat)(unit, 72, 0);
+	v.maxDurability = At<ItemIntFn>(kMaxDur)(unit);
+	v.quantity      = At<GetStatFn>(kGetStat)(unit, 70, 0);
+	uintptr_t list  = 0;
+	SafeReadBytes(reinterpret_cast<uintptr_t>(unit) + 0x88, &list, sizeof(list));
+	uint8_t head[0xC0] = {};
+	if (list == 0 || !SafeReadBytes(list, head, sizeof(head))) {
+		return;
+	}
+	uintptr_t entries = 0;
+	uint32_t  count   = 0;
+	memcpy(&entries, head + 0xA8, 8);
+	memcpy(&count, head + 0xB0, 4);
+	count = std::min<uint32_t>(count, 256);
+	static thread_local uint8_t raw[256 * 16];
+	if (entries == 0 || count == 0 || !SafeReadBytes(entries, raw, count * 16)) {
+		return;
+	}
+	for (uint32_t i = 0; i < count && v.chargeCount < 4; ++i) {
+		uint32_t stat;
+		int32_t  value;
+		memcpy(&stat, raw + i * 16 + 4, 4);
+		memcpy(&value, raw + i * 16 + 8, 4);
+		if (stat == 204) {
+			v.charges[v.chargeCount++] = static_cast<uint32_t>(value);
+		}
+	}
+}
+
+Tracked* Find(uint32_t id, bool create) {
+	for (Tracked& t : g_tracked) {
+		if (t.used && t.id == id) {
+			return &t;
+		}
+	}
+	if (!create) {
+		return nullptr;
+	}
+	for (Tracked& t : g_tracked) {
+		if (!t.used) {
+			t      = Tracked {};
+			t.used = true;
+			t.id   = id;
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+void Record(Side& side, const Values& v, int64_t now, uint32_t mode) {
+	if (side.seen && !(side.now == v)) {
+		Change& c    = side.history[side.next];
+		c.at         = now;
+		c.before     = side.now;
+		c.after      = v;
+		c.playerMode = mode;
+		side.next    = (side.next + 1) % kHistory;
+		side.count   = std::min(side.count + 1, kHistory);
+	}
+	side.now  = v;
+	side.seen = true;
+}
+
+std::string Show(const Values& v) {
+	std::string text;
+	Add(text, "durability %d/%d", v.durability, v.maxDurability);
+	if (v.quantity != 0) {
+		Add(text, ", quantity %d", v.quantity);
+	}
+	for (int i = 0; i < v.chargeCount; ++i) {
+		Add(text, ", charges %u/%u", v.charges[i] & 0xff, v.charges[i] >> 8);
+	}
+	return text;
+}
+
+void AddHistory(std::string& out, const char* name, const Side& side) {
+	Add(out, "  %s now: %s\n", name, Show(side.now).c_str());
+	if (side.count == 0) {
+		Add(out, "  %s changes: none seen since tracking began\n", name);
+		return;
+	}
+	Add(out, "  %s changes (oldest first):\n", name);
+	for (int k = 0; k < side.count; ++k) {
+		const Change& c = side.history[(side.next - side.count + k + kHistory) % kHistory];
+		Add(out, "    %s  %s  ->  %s   (character %s)\n", Stamp(c.at, false).c_str(), Show(c.before).c_str(), Show(c.after).c_str(), ModeName(c.playerMode));
+	}
+}
+
+// Under g_traceLock, after a server read.
+void Compare(int64_t now) {
+	for (Tracked& t : g_tracked) {
+		if (!t.used || !t.client.seen || !t.server.seen || !t.equippedClient || !t.equippedServer) {
+			continue;
+		}
+		const bool differ = !(t.client.now == t.server.now);
+		if (differ && t.differSince == 0) {
+			t.differSince = now;
+		}
+		if (differ && !t.reported && Ms(now - t.differSince) >= kMismatchMs && g_reports < 200) {
+			t.reported = true;
+			++g_reports;
+			std::string out;
+			Add(out, "==== %s  %s (%s, id %u): the two copies have disagreed for %.1f s ====\n", Stamp(now, true).c_str(), Code(t.code).c_str(), SlotName(t.slot), t.id,
+			    Ms(now - t.differSince));
+			bool loading = false;
+			Add(out, "  where: %s\n", WhereLine(t.differSince, &loading).c_str());
+			AddHistory(out, "server", t.server);
+			AddHistory(out, "client", t.client);
+			Add(out, "\n");
+			SaveText(g_file, out, true);
+			LogF("repair trace: %s (%s) - server %s, client %s; written to repair-trace.log", Code(t.code).c_str(), SlotName(t.slot), Show(t.server.now).c_str(),
+			     Show(t.client.now).c_str());
+		}
+		if (!differ && t.differSince != 0) {
+			if (t.reported) {
+				std::string out;
+				Add(out, "---- %s  %s (%s, id %u): the copies agree again after %.1f s (%s)\n\n", Stamp(now, true).c_str(), Code(t.code).c_str(), SlotName(t.slot), t.id,
+				    Ms(now - t.differSince), Show(t.server.now).c_str());
+				SaveText(g_file, out, true);
+			}
+			t.differSince = 0;
+			t.reported    = false;
+		}
+	}
+}
+
+struct Seen {
+	int              count = 0;
+	uint32_t         ids[kItems]     = {};
+	uint32_t         codes[kItems]   = {};
+	int32_t          slots[kItems]   = {};
+	D2RL::ItemHandle handles[kItems] = {};
+};
+
+D2RL::Inventory::IterationAction __cdecl Collect(const D2RL::PluginContext*, const D2RL::Items::ItemInfo* info, void* userData) noexcept {
+	Seen* seen = static_cast<Seen*>(userData);
+	if (info != nullptr && info->structSize >= D2RL::Items::ItemInfoRequiredSize && seen->count < kItems) {
+		seen->ids[seen->count]       = info->runtimeId;
+		seen->codes[seen->count]     = info->code;
+		seen->slots[seen->count]     = info->bodyLocation;
+		seen->handles[seen->count++] = info->handle;
+	}
+	return D2RL::Inventory::IterationAction::Continue;
+}
+
+bool ListEquipped(const D2RL::PluginContext* context, Seen& seen) {
+	D2RL::PlayerHandle player = D2RL::InvalidPlayerHandle;
+	if (g_inventory->getLocalPlayer(context, &player) != D2RL::Inventory::Result::Success) {
+		return false;
+	}
+	const D2RL::Inventory::ItemFilter filter {
+		.structSize    = D2RL::Inventory::ItemFilterSize,
+		.flags         = 0,
+		.containerMask = D2RL::Items::ContainerBit(D2RL::Items::ItemContainer::Equipment),
+		.reserved      = 0,
+	};
+	return g_inventory->forEachInventoryItem(context, player, &filter, Collect, &seen) == D2RL::Inventory::Result::Success;
+}
+
+struct ServerRead {
+	Values values;
+	bool   ok = false;
+};
+
+void __cdecl ReadServer(const D2RL::PluginContext*, void* nativeItem, void* userData) noexcept {
+	uint32_t type = 0;
+	if (nativeItem != nullptr && SafeReadBytes(reinterpret_cast<uintptr_t>(nativeItem), &type, sizeof(type)) && type == 4) {
+		LightRead(nativeItem, static_cast<ServerRead*>(userData)->values);
+		static_cast<ServerRead*>(userData)->ok = true;
+	}
+}
+
+void __cdecl ServerStep(const D2RL::PluginContext* context, void* modeData) noexcept {
+	const uint32_t mode = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(modeData));
+	Seen           seen;
+	ServerRead     reads[kItems];
+	if (ListEquipped(context, seen)) {
+		for (int i = 0; i < seen.count; ++i) {
+			static_cast<void>(g_items->editNativeItem(context, seen.handles[i], ReadServer, &reads[i]));
+		}
+	}
+	const int64_t now = Now();
+	{
+		const TraceLocked lock;
+		for (Tracked& t : g_tracked) {
+			t.equippedServer = false;
+		}
+		for (int i = 0; i < seen.count; ++i) {
+			if (!reads[i].ok) {
+				continue;
+			}
+			if (Tracked* t = Find(seen.ids[i], true)) {
+				t->equippedServer = true;
+				Record(t->server, reads[i].values, now, mode);
+			}
+		}
+		Compare(now);
+	}
+	g_queued.store(false);
+}
+
+void __cdecl ClientStep(const D2RL::PluginContext* context, void*) noexcept {
+	Seen           seen;
+	const bool     listed = ListEquipped(context, seen);
+	const uint32_t mode   = ClientPlayerMode();
+	Values         values[kItems];
+	bool           found[kItems] = {};
+	for (int i = 0; listed && i < seen.count; ++i) {
+		if (void* unit = reinterpret_cast<void*>(FindClientItem(seen.ids[i]))) {
+			LightRead(unit, values[i]);
+			found[i] = true;
+		}
+	}
+	const int64_t now = Now();
+	{
+		const TraceLocked lock;
+		for (Tracked& t : g_tracked) {
+			t.equippedClient = false;
+		}
+		for (int i = 0; listed && i < seen.count; ++i) {
+			Tracked* t = found[i] ? Find(seen.ids[i], true) : nullptr;
+			if (t == nullptr) {
+				continue;
+			}
+			t->code           = seen.codes[i];
+			t->slot           = seen.slots[i];
+			t->equippedClient = true;
+			Record(t->client, values[i], now, mode);
+		}
+		// forget items that are no longer equipped on either side
+		for (Tracked& t : g_tracked) {
+			if (t.used && !t.equippedClient && !t.equippedServer) {
+				t.used = false;
+			}
+		}
+	}
+	if (g_threads->runOnGameThread(g_ctx, ServerStep, reinterpret_cast<void*>(static_cast<uintptr_t>(mode))) != D2RL::Threads::Result::Success) {
+		g_queued.store(false);
+	}
+}
+
+// Frame thread, every frame.
+void FrameStep(int64_t now) {
+	if (!g_on.load(std::memory_order_relaxed) || !g_inGame.load(std::memory_order_relaxed) || now < g_nextAt) {
+		return;
+	}
+	g_nextAt = now + Ticks(kEveryMs);
+	if (g_queued.exchange(true)) {
+		return;
+	}
+	if (g_threads->runOnUiThread(g_ctx, ClientStep, nullptr) != D2RL::Threads::Result::Success) {
+		g_queued.store(false);
+	}
+}
+
+// At load; returns what to log.
+std::string Start() {
+	if (g_threads == nullptr) {
+		return "repair trace: off (no thread service)";
+	}
+	uint32_t ntAt = 0, stamp = 0;
+	if (!SafeReadBytes(g_exeBase + 0x3c, &ntAt, sizeof(ntAt)) || !SafeReadBytes(g_exeBase + ntAt + 8, &stamp, sizeof(stamp)) || stamp != kKnownImage) {
+		return "repair trace: off (written for game image 6ab3782c only)";
+	}
+	if (g_ctx->QueryService(&g_inventory) != D2RL::ServiceQueryResult::Success
+	    || !D2RL::HasInventoryServiceField(g_inventory, offsetof(D2RL::InventoryService, getLocalPlayer) + sizeof(void*))) {
+		g_inventory = nullptr;
+		return "repair trace: off (no inventory service)";
+	}
+	if (g_ctx->QueryService(&g_items) != D2RL::ServiceQueryResult::Success
+	    || !D2RL::HasItemServiceField(g_items, offsetof(D2RL::ItemService, editNativeItem) + sizeof(void*))) {
+		g_items = nullptr;
+		return "repair trace: off (no item service)";
+	}
+	g_file = g_outDir + L"\\repair-trace.log";
+	std::string opening;
+	Add(opening, "======== Lag Finder %s repair trace, session started %s ========\n\n", kVersion, Stamp(Now(), true).c_str());
+	SaveText(g_file, opening, true);
+	g_on.store(true);
+	return "repair trace: on (equipped items compared about 12 times a second; disagreements go to repair-trace.log)";
+}
+
+}
+
 }

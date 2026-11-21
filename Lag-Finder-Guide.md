@@ -236,3 +236,16 @@ flags and every stat - and says which items differ. The full list goes to
 
 Lag Finder now asks the loader for "native hooks", only because the call that reads an item's
 server copy needs it. It still hooks and patches nothing.
+
+## 0.4.0 (2026-11-21): repair trace
+
+`lag repair` showed why Repair All fails: one equipped item's durability is 1 lower on the
+game's server than in your game, so the two repair prices differ. Which item it is changes; it
+is a durability update the server sent that never arrived (D2RLoader's core does the sending).
+
+The repair trace watches for that moment. About 12 times a second it compares durability,
+quantity and charges of your equipped items on both sides. When they disagree for more than 2 s
+it writes to `d2rloader\lag-finder\repair-trace.log`: the item, where you were, and the last
+changes on each side with the time and what your character was doing (attacking, getting hit,
+casting). Then it writes a line again when they agree (for example after you re-equip).
+Turn it off with `repair_trace = false` in lag-finder.toml. It reads only.
