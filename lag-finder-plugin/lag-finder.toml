@@ -49,5 +49,7 @@ unit_counts = true
 # charges of your equipped items between your game and the game's server. When they disagree
 # for more than 2 s, what changed on each side (and what your character was doing) goes to
 #     mods\<mod>\d2rloader\lag-finder\repair-trace.log
-# Reads only. Only works on the game version it was written for.
+# Reads only; to see whether each durability loss was sent, it watches the game's weapon wear
+# routine with one hook (it runs the routine unchanged). Only works on the game version it
+# was written for. false = no trace and no hook.
 repair_trace = true

@@ -35,7 +35,7 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.4.0";
+constexpr const char* kVersion        = "0.4.1";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
 constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
@@ -2049,7 +2049,8 @@ constexpr D2RL::PluginInfo kPluginInfo {
 	.author      = "Latedozer",
 	.description = "Finds what a lag spike was spent on: which plugin, which part of the game, graphics or disk.",
 	// NativeHooks only for ItemService::editNativeItem, which "lag repair" uses to READ the
-	// server copy of an item; Lag Finder still hooks and patches nothing.
+	// server copy of an item, and for the repair trace's one watch hook on the weapon wear routine
+	// (0x441b10, only with repair_trace on: it calls the original and records what changed).
 	.flags       = static_cast<D2RL::PluginFlags>(static_cast<uint32_t>(D2RL::PluginFlags::Shared) | static_cast<uint32_t>(D2RL::PluginFlags::NativeHooks)),
 	.reserved    = {},
 };

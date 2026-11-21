@@ -620,6 +620,8 @@ void AddHistory(std::string& out, const char* name, const Side& side) {
 	}
 }
 
+void AddWears(std::string& out, uint32_t id); // below, with the hook
+
 // Under g_traceLock, after a server read.
 void Compare(int64_t now) {
 	for (Tracked& t : g_tracked) {
@@ -635,11 +637,12 @@ void Compare(int64_t now) {
 			++g_reports;
 			std::string out;
 			Add(out, "==== %s  %s (%s, id %u): the two copies have disagreed for %.1f s ====\n", Stamp(now, true).c_str(), Code(t.code).c_str(), SlotName(t.slot), t.id,
-			    Ms(now - t.differSince));
+			    Ms(now - t.differSince) / 1000.0);
 			bool loading = false;
 			Add(out, "  where: %s\n", WhereLine(t.differSince, &loading).c_str());
 			AddHistory(out, "server", t.server);
 			AddHistory(out, "client", t.client);
+			AddWears(out, t.id);
 			Add(out, "\n");
 			SaveText(g_file, out, true);
 			LogF("repair trace: %s (%s) - server %s, client %s; written to repair-trace.log", Code(t.code).c_str(), SlotName(t.slot), Show(t.server.now).c_str(),
@@ -649,7 +652,7 @@ void Compare(int64_t now) {
 			if (t.reported) {
 				std::string out;
 				Add(out, "---- %s  %s (%s, id %u): the copies agree again after %.1f s (%s)\n\n", Stamp(now, true).c_str(), Code(t.code).c_str(), SlotName(t.slot), t.id,
-				    Ms(now - t.differSince), Show(t.server.now).c_str());
+				    Ms(now - t.differSince) / 1000.0, Show(t.server.now).c_str());
 				SaveText(g_file, out, true);
 			}
 			t.differSince = 0;
@@ -787,6 +790,88 @@ void FrameStep(int64_t now) {
 	}
 }
 
+// ---- the weapon wear routine, watched ----
+// 0x441b10(game, player, item): a weapon's chance to lose durability on use. Every path in it
+// that lowers durability then sends the new value to the player's client (0x47a190 after
+// 0x48fde0(player) gives the client; the send is skipped only when that is null). So a drop
+// seen here with a client = the update was handed to D2RLoader's send; a server drop with no
+// call here = something else lowered it without telling the client.
+constexpr uint64_t kWearRva        = 0x441b10;
+constexpr uint8_t  kWearEntry[]    = { 0x48, 0x89, 0x6c, 0x24, 0x10, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57 };
+constexpr uint64_t kPlayerClient   = 0x48fde0;
+constexpr int      kWearHistory    = 48;
+using WearFn                       = uint64_t(__fastcall*)(void* game, void* player, void* item);
+using PlayerClientFn               = void*(__fastcall*)(void* player);
+WearFn g_originalWear              = nullptr;
+
+struct Wear {
+	int64_t  at = 0;
+	uint32_t itemId = 0;
+	int      before = 0, after = 0;
+	bool     client = false;
+};
+Wear g_wears[kWearHistory]; // under g_traceLock
+int  g_wearNext = 0, g_wearCount = 0;
+std::atomic<uint32_t> g_wearCalls { 0 };
+
+uint64_t __fastcall WearHook(void* game, void* player, void* item) {
+	uint32_t header[3] = {};
+	const bool isItem = item != nullptr && SafeReadBytes(reinterpret_cast<uintptr_t>(item), header, sizeof(header)) && header[0] == 4;
+	const int  before = isItem ? At<GetStatFn>(kGetStat)(item, 72, 0) : 0;
+	const uint64_t result = g_originalWear(game, player, item);
+	g_wearCalls.fetch_add(1, std::memory_order_relaxed);
+	if (isItem) {
+		const int after = At<GetStatFn>(kGetStat)(item, 72, 0);
+		if (after != before) {
+			const bool      client = player != nullptr && reinterpret_cast<PlayerClientFn>(g_exeBase + kPlayerClient)(player) != nullptr;
+			const TraceLocked lock;
+			g_wears[g_wearNext] = { Now(), header[2], before, after, client };
+			g_wearNext          = (g_wearNext + 1) % kWearHistory;
+			g_wearCount         = std::min(g_wearCount + 1, kWearHistory);
+		}
+	}
+	return result;
+}
+
+// Under g_traceLock: the watched routine's durability drops for one item.
+void AddWears(std::string& out, uint32_t id) {
+	if (g_originalWear == nullptr) {
+		Add(out, "  weapon wear routine: not watched (hook not installed)\n");
+		return;
+	}
+	int shown = 0;
+	for (int k = 0; k < g_wearCount; ++k) {
+		const Wear& w = g_wears[(g_wearNext - g_wearCount + k + kWearHistory) % kWearHistory];
+		if (w.itemId != id) {
+			continue;
+		}
+		if (shown++ == 0) {
+			Add(out, "  weapon wear routine (0x441b10) lowered it:\n");
+		}
+		Add(out, "    %s  durability %d -> %d, update %s\n", Stamp(w.at, false).c_str(), w.before, w.after,
+		    w.client ? "handed to the send (player has a client)" : "NOT sent (player had no client)");
+	}
+	if (shown == 0) {
+		Add(out, "  weapon wear routine (0x441b10): lowered nothing on this item (%u calls in all) - its durability was changed elsewhere\n", g_wearCalls.load());
+	}
+}
+
+void InstallWearHook() {
+	const D2RL::PluginApi* api = g_ctx->GetApi();
+	if (api == nullptr || D2RL::ApiInstallInlineHook(api) == nullptr) {
+		LogF("repair trace: no inline hooks in this loader; the weapon wear routine is not watched");
+		return;
+	}
+	D2RL::InlineHookRegistration hook = D2RL::MakeInlineHook(kWearRva, kWearEntry, sizeof(kWearEntry), reinterpret_cast<void*>(&WearHook),
+	                                                         reinterpret_cast<void**>(&g_originalWear));
+	if (!D2RL::ApiInstallInlineHook(api)(g_ctx, &hook) || g_originalWear == nullptr) {
+		g_originalWear = nullptr;
+		LogF("repair trace: the weapon wear routine (0x441b10) could not be watched (not the expected code, or hooked by another plugin)");
+		return;
+	}
+	LogF("repair trace: watching the weapon wear routine (0x441b10)");
+}
+
 // At load; returns what to log.
 std::string Start() {
 	if (g_threads == nullptr) {
@@ -810,6 +895,7 @@ std::string Start() {
 	std::string opening;
 	Add(opening, "======== Lag Finder %s repair trace, session started %s ========\n\n", kVersion, Stamp(Now(), true).c_str());
 	SaveText(g_file, opening, true);
+	InstallWearHook();
 	g_on.store(true);
 	return "repair trace: on (equipped items compared about 12 times a second; disagreements go to repair-trace.log)";
 }
