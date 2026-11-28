@@ -403,24 +403,6 @@ DWORD WINAPI Unloader(void* unload) {
 
 }
 
-// D2RCore's import slot for FlushFileBuffers (as the plugins find it)
-void** FindFlushSlot(HMODULE module) {
-	const auto base = reinterpret_cast<uintptr_t>(module);
-	const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
-	const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-	for (auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); d->Name != 0; ++d) {
-		const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + d->OriginalFirstThunk);
-		auto*       slots = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + d->FirstThunk);
-		for (size_t i = 0; d->OriginalFirstThunk != 0 && names[i].u1.AddressOfData != 0; ++i) {
-			if (!IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal)
-				&& strcmp(reinterpret_cast<const char*>(reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names[i].u1.AddressOfData)->Name), "FlushFileBuffers") == 0) {
-				return reinterpret_cast<void**>(&slots[i].u1.Function);
-			}
-		}
-	}
-	return nullptr;
-}
-
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	if (argc < 6) {
@@ -429,7 +411,6 @@ int main(int argc, char** argv) {
 	}
 	const std::string work = argv[3];
 	const bool        full = strcmp(argv[5], "full") == 0;
-	LoadLibraryW(L"D2RCore.dll"); // the stand-in next to this program: the summary reads its flush import
 	if (!ReadAll(Wide(argv[4]), g_config)) {
 		printf("cannot read the config %s\n", argv[4]);
 		return 2;
@@ -614,21 +595,6 @@ int main(int argc, char** argv) {
 		RunFrames(600);
 	}
 
-	// Background Log Flush: in the full run D2RCore's FlushFileBuffers import is pointed into a
-	// module of that name before the summary is written; in the timing run it is left as it is.
-	if (full) {
-		const HMODULE core = GetModuleHandleW(L"D2RCore.dll");
-		const HMODULE blf  = LoadLibraryW((Wide(work.c_str()) + L"\\d2rloader\\plugins\\d2rl-background-log-flush.dll").c_str());
-		void**        slot = core != nullptr ? FindFlushSlot(core) : nullptr;
-		Check(core != nullptr && blf != nullptr && slot != nullptr, "log flush: the stand-in D2RCore and Background Log Flush are loaded");
-		if (blf != nullptr && slot != nullptr) {
-			DWORD old = 0;
-			VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old);
-			*slot = reinterpret_cast<void*>(GetProcAddress(blf, "StandInFlush"));
-			VirtualProtect(slot, sizeof(void*), old, &old);
-		}
-	}
-
 	// unload while a stall is going on
 	g_deliverFrames       = false;
 	const HANDLE unloader = CreateThread(nullptr, 0, Unloader, reinterpret_cast<void*>(unload), 0, nullptr);
@@ -711,11 +677,8 @@ int main(int argc, char** argv) {
 
 		Check(g_consoleText.find("while playing") != std::string::npos && g_consoleText.find("by main cause") != std::string::npos, "console: 'lag' prints the totals");
 		Check(summary.find("slow_plugin.dll (plugin)") != std::string::npos, "summary: the other plugin is in the totals");
-		Check(summary.find("plugin log lines are flushed to disk in the background, by Background Log Flush") != std::string::npos,
-		      "summary: says log lines are flushed by Background Log Flush when D2RCore's flush points there");
+		Check(summary.find("plugin log lines are flushed") == std::string::npos, "summary: no line about who flushes plugin log lines (0.6.0: D2RCore is not looked at)");
 	} else {
-		Check(summary.find("plugin log lines are flushed to disk on the thread that logs") != std::string::npos,
-		      "summary: says log lines wait for the disk when D2RCore's flush is kernel32's");
 		Check(burn.find("not traced (trace_stalls is off)") != std::string::npos, "timing only: the stall is listed without a cause");
 		Check(spikes.find("samples of thread") == std::string::npos, "timing only: no thread was looked at");
 	}

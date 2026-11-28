@@ -269,3 +269,20 @@ client heard neither. To see where those changes go:
   stat calls for that item.
 
 `repair_trace = false` turns all of it off, the watching included.
+
+## 0.6.0 (2026-11-28): trimmed for D2RLoader 1.4.0
+
+D2RLoader 1.4.0 previews stop the game when a plugin changes D2RCore.dll. Lag Finder never
+changed it, but two parts are no longer needed and were taken out:
+
+- The summary's second line ("plugin log lines are flushed to disk ..."). It read where D2RCore's
+  `FlushFileBuffers` import points, to show whether Background Log Flush was doing its job.
+  Background Log Flush 1.2.0 leaves D2RCore alone, so there is nothing left to report.
+- The repair trace (0.4.0-0.5.3: `repair_trace`, `repair-trace.log`, `repair-events.log`, the
+  watch on the wear routine and the wide net over D2RLoader's stat functions). It found the
+  cause on 2026-11-21. A `repair_trace` line left in lag-finder.toml is ignored.
+
+Kept: `lag repair` (compare both copies of your equipped items) and `repair_layer_fix`. On the
+1.4.0 preview.9 the wear half of the fix says "NOT applied": the loader changes that code itself
+there, possibly fixing the bug. Wear a weapon down and try Repair All or `lag repair` to see.
+The charges half still applies.
