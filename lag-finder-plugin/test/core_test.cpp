@@ -151,6 +151,31 @@ int main(int argc, char** argv) {
 	}
 	Check(text.find("of the samples") != std::string::npos || text.find("of the time") == std::string::npos, "samples without times are counted as samples");
 
+	// 3b. deep chains (the render-graph wait of 2026-11-26, 12 game frames): samples are still
+	//     grouped by their first 8 frames, and the printed chain goes on to the deepest frames.
+	if (game.timestamp == 0x6ab3782c) {
+		std::vector<lag::Sample> deep;
+		const uint64_t           frames[] = { 0x9e9d40, 0x9e9770, 0x9e9ec0, 0xf1bd50, 0xe37640, 0x650300, 0x654900, 0x658020, 0x93b40, 0x8b3c0, 0xb62c0, 0x7e460 };
+		for (int k = 0; k < 6; ++k) {
+			lag::Sample s;
+			for (const uint64_t f : frames) {
+				s.pc[s.depth++] = G + f + 5;
+			}
+			if (k == 5) {
+				s.pc[s.depth - 1] = G + 0x77530 + 5; // one sample with a different outermost caller
+			}
+			deep.push_back(s);
+		}
+		const std::string deepText = lag::DescribeSamples(table, deep.data(), deep.size(), "  ", nullptr);
+		printf("%s", deepText.c_str());
+		Check(deepText.find("most common call chain (6 of 6 samples)") != std::string::npos || deepText.find("6 of 6 samples") != std::string::npos,
+		      "deep chains that differ past frame 8 stay one group");
+		Check(deepText.find("called from D2R+0x93b40") != std::string::npos && deepText.find("called from D2R+0xb62c0") != std::string::npos
+		          && deepText.find("called from D2R+0x7e460") != std::string::npos,
+		      "the printed chain goes past 8 frames, to the outermost caller (the most common one)");
+		Check(deepText.find("next most common") == std::string::npos, "and is not split into a second chain");
+	}
+
 	// 4. a plugin writing a log line, where one look waited 490 ms for the disk, beside a quick
 	//    look in the game: the time-weighted report blames the disk, named after the plugin.
 	if (game.timestamp == 0x6ab3782c) {

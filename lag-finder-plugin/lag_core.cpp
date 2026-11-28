@@ -604,6 +604,7 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 	double                      doing[static_cast<int>(Doing::Count)] = {};
 	Tally                       owners, plugins, functions, systemTops, chains, disk;
 	std::map<std::string, int>  chainSamples;
+	std::map<std::string, Tally> fullChains; // per group: its full chains past the first 8 frames
 	std::map<std::string, double> diskLongest;
 	std::map<std::string, Kind> ownerKind;
 	double                      total = 0;
@@ -646,18 +647,28 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 			owners[at.module->name] += w;
 			ownerKind[at.module->name] = at.module->kind;
 			functions[at.label] += w;
+			// Samples are grouped by their first 8 frames (deeper callers vary more and would
+			// split the groups); each group also keeps its full chains, all frames the look
+			// copied, and the most common of those is the one printed.
 			std::string chain = at.label;
-			for (int i = owner + 1, shown = 1; i < sample.depth && shown < 8; ++i) {
+			std::string full;
+			for (int i = owner + 1, shown = 1; i < sample.depth; ++i) {
 				const Place& caller = place(sample.pc[i], true);
 				if (caller.module != nullptr && caller.module->kind == Kind::System) {
 					continue;
 				}
-				chain += "\n";
-				chain += caller.label;
+				if (shown < 8) {
+					chain += "\n";
+					chain += caller.label;
+				} else {
+					full += "\n";
+					full += caller.label;
+				}
 				++shown;
 			}
 			chains[chain] += w;
 			++chainSamples[chain];
+			fullChains[chain][full] += w;
 		}
 		if (owner != 0) {
 			systemTops[top.label] += w;
@@ -756,7 +767,9 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 		} else {
 			Append(out, "%s%s call chain (%d of %u samples):\n", indent, i == 0 ? "most common" : "next most common", n, static_cast<unsigned>(count));
 		}
-		const std::string& chain = rankedChains[i].first;
+		// the group's most common full chain: its first 8 frames, then the deeper ones
+		const auto         deeper = Ranked(fullChains[rankedChains[i].first]);
+		const std::string  chain  = rankedChains[i].first + (deeper.empty() ? std::string() : deeper[0].first);
 		size_t             from  = 0;
 		bool               head  = true;
 		while (from <= chain.size()) {
