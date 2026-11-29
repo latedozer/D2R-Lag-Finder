@@ -816,4 +816,66 @@ std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t 
 	return out;
 }
 
+// ---- the client's unit table -------------------------------------------------------------
+
+void FindUnitWalkers(const uint8_t* code, size_t size, uint32_t codeRva, std::vector<UnitWalker>& out) {
+	static const uint8_t head[] = { 0x48, 0x8b, 0xf1, 0x48, 0x8d, 0x3d };
+	if (size < 48) {
+		return;
+	}
+	for (size_t i = 0; i + 48 <= size; ++i) {
+		if (code[i] != 0x48 || memcmp(code + i, head, sizeof(head)) != 0) {
+			continue;
+		}
+		const uint8_t* p = code + i + 3; // lea rdi,[rip+a]
+		if (p[7] != 0x48 || p[8] != 0x8d || p[9] != 0x2d) {
+			continue; // lea rbp,[rip+b]
+		}
+		static const uint8_t walk[] = { 0x48, 0x8b, 0x0f, 0x48, 0x85, 0xc9, 0x74 };
+		if (memcmp(p + 14, walk, sizeof(walk)) != 0) {
+			continue;
+		}
+		int32_t a, b;
+		memcpy(&a, p + 3, 4);
+		memcpy(&b, p + 10, 4);
+		const int64_t first = static_cast<int64_t>(codeRva) + static_cast<int64_t>(i) + 3 + 7 + a;
+		const int64_t end   = static_cast<int64_t>(codeRva) + static_cast<int64_t>(i) + 3 + 14 + b;
+		if (first <= 0 || end - first != 0x400) {
+			continue;
+		}
+		// mov rbx,[rcx+next]; call rsi - right after the je, maybe after a 3-byte nop
+		const uint8_t* q = p + 14 + sizeof(walk) + 1;
+		for (int skip = 0; skip <= 8; ++skip, ++q) {
+			if (q[0] == 0x48 && q[1] == 0x8b && q[2] == 0x99 && q[7] == 0xff && q[8] == 0xd6) {
+				uint32_t next;
+				memcpy(&next, q + 3, 4);
+				if (next < 0x1000 && (next & 7) == 0) {
+					out.push_back({ static_cast<uint32_t>(first), next });
+				}
+				break;
+			}
+		}
+	}
+}
+
+UnitTable PickUnitTable(const std::vector<UnitWalker>& walkers) {
+	UnitTable best;
+	for (const UnitWalker& base : walkers) {
+		UnitTable candidate { base.table, base.next, 0 };
+		bool      typeOne = false;
+		for (const UnitWalker& other : walkers) {
+			if (other.next != base.next || other.table < base.table || (other.table - base.table) % 0x400 != 0 || other.table - base.table >= 8 * 0x400) {
+				continue;
+			}
+			++candidate.seen;
+			typeOne = typeOne || other.table - base.table == 0x400;
+		}
+		// type 0 is the lowest one that has a type 1 next to it
+		if (typeOne && candidate.seen >= 3 && (best.rva == 0 || candidate.seen > best.seen || (candidate.seen == best.seen && candidate.rva < best.rva))) {
+			best = candidate;
+		}
+	}
+	return best;
+}
+
 }

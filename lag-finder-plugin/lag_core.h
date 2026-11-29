@@ -127,4 +127,25 @@ struct Blame {
 // Text block describing a set of samples of one thread. Lines are indented by `indent`.
 std::string DescribeSamples(ModuleTable& modules, const Sample* samples, size_t count, const char* indent, Blame* blame);
 
+// ---- the client's unit table -------------------------------------------------------------
+
+// The game has one small function per unit type that walks that type's 128 hash buckets:
+//     mov rsi,rcx; lea rdi,[rip+first bucket]; lea rbp,[rip+end]; mov rcx,[rdi]; test rcx,rcx;
+//     je ..; (nop); mov rbx,[rcx+next]; call rsi
+// FindUnitWalkers lists them in `code` (which starts at image offset codeRva).
+struct UnitWalker {
+	uint32_t table = 0; // image offset of the type's first bucket
+	uint32_t next  = 0; // offset of the "next unit" pointer in a unit
+};
+void FindUnitWalkers(const uint8_t* code, size_t size, uint32_t codeRva, std::vector<UnitWalker>& out);
+
+struct UnitTable {
+	uint32_t rva  = 0; // image offset of type 0's buckets; type n is at rva + n * 0x400
+	uint32_t next = 0;
+	int      seen = 0; // walkers that agree
+};
+// The table the walkers agree on: at least three of them, 0x400 apart, same next offset.
+// rva == 0 when they do not agree.
+UnitTable PickUnitTable(const std::vector<UnitWalker>& walkers);
+
 }

@@ -35,11 +35,9 @@
 
 namespace {
 
-constexpr const char* kVersion        = "0.6.0";
+constexpr const char* kVersion        = "0.7.0";
 constexpr size_t      kStackCopyBytes = 256 * 1024;
 constexpr size_t      kMaxSamples     = 3000;
-constexpr uint32_t    kKnownImage     = 0x6AB3782C; // the image the unit table address below is for
-constexpr uint64_t    kClientUnits    = 0x2A23910;  // client unit table: 128 buckets per unit type
 
 struct Config {
 	bool enabled          = true;
@@ -829,24 +827,65 @@ bool InFront(int64_t now) {
 	return g_focus;
 }
 
-// Counts from the client's unit table. Only for the image the table address is known for.
+// The client's unit table, found in the game's code (watcher thread, once). Its address is read
+// from the game's own "for every unit of type N" functions, so it does not depend on the build.
+lag::UnitTable g_units;
+bool           g_unitsLooked = false;
+
+void FindUnitTable() {
+	g_unitsLooked     = true;
+	const auto* dos   = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_exeBase);
+	const auto* nt    = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_exeBase + static_cast<uintptr_t>(dos->e_lfanew));
+	const auto* sec   = IMAGE_FIRST_SECTION(nt);
+	const int64_t at  = Now();
+	std::vector<lag::UnitWalker> walkers;
+	for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+		if ((sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) {
+			continue;
+		}
+		uintptr_t       address = g_exeBase + sec[i].VirtualAddress;
+		const uintptr_t end     = address + sec[i].Misc.VirtualSize;
+		// only what can be read: committed, not a guard page, not no-access
+		while (address < end) {
+			MEMORY_BASIC_INFORMATION info {};
+			if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) {
+				break;
+			}
+			const uintptr_t regionEnd = std::min<uintptr_t>(end, reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize);
+			const bool      readable  = info.State == MEM_COMMIT && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 && info.Protect != PAGE_EXECUTE;
+			if (readable && regionEnd > address) {
+				lag::FindUnitWalkers(reinterpret_cast<const uint8_t*>(address), regionEnd - address, static_cast<uint32_t>(address - g_exeBase), walkers);
+			}
+			address = regionEnd;
+		}
+	}
+	g_units = lag::PickUnitTable(walkers);
+	if (g_units.rva != 0) {
+		LogF("unit counts: the client's unit table is at D2R+0x%x (found from %d of the game's unit walkers in %.0f ms)", g_units.rva, g_units.seen, Ms(Now() - at));
+	} else {
+		LogF("unit counts: off - the game's unit walker functions were not found (%u candidates); stalls are listed without monster counts",
+		     static_cast<unsigned>(walkers.size()));
+	}
+}
+
+// Counts from the client's unit table.
 std::string UnitCounts() {
-	const lag::Module* game = g_modules.Find(g_exeBase);
-	if (!g_cfg.unitCounts || game == nullptr || game->timestamp != kKnownImage || !g_inGame.load()) {
+	if (!g_cfg.unitCounts || g_units.rva == 0 || !g_inGame.load()) {
 		return "";
 	}
+	const size_t bodySize = std::max<size_t>(16, g_units.next + 8);
 	int monsters = 0, corpses = 0, missiles = 0, ground = 0;
 	for (const int type : { 1, 3, 4 }) {
 		uintptr_t buckets[128] = {};
-		if (!SafeReadBytes(g_exeBase + kClientUnits + static_cast<uintptr_t>(type) * 0x400, buckets, sizeof(buckets))) {
+		if (!SafeReadBytes(g_exeBase + g_units.rva + static_cast<uintptr_t>(type) * 0x400, buckets, sizeof(buckets))) {
 			return "";
 		}
 		int guard = 0;
 		for (int bucket = 0; bucket < 128; ++bucket) {
 			uintptr_t unit = buckets[bucket];
 			while (unit != 0 && guard < 8192) {
-				uint8_t body[0x160] = {};
-				if (!SafeReadBytes(unit, body, sizeof(body))) {
+				uint8_t body[0x1000 + 8] = {};
+				if (!SafeReadBytes(unit, body, bodySize)) {
 					break;
 				}
 				uint32_t header[4];
@@ -862,7 +901,7 @@ std::string UnitCounts() {
 				} else if (header[3] == 3 || header[3] == 5) {
 					++ground; // item modes 3 and 5: on the ground, dropping
 				}
-				memcpy(&unit, body + 0x158, sizeof(unit));
+				memcpy(&unit, body + g_units.next, sizeof(unit));
 			}
 		}
 	}
@@ -926,8 +965,55 @@ struct Busy {
 	std::vector<DWORD>                        picks;
 	std::map<DWORD, std::vector<lag::Sample>> samples;
 	int64_t                                   cost = 0;
+	uint64_t                                  sysIdle = 0, sysTotal = 0; // GetSystemTimes when the watch began (0: unknown)
+	int                                       early = 0;                 // picks made from the time before the stall
 };
 Busy g_busy;
+
+// Processor time of every thread, read every 100 ms outside stalls, so a stall can name the
+// threads that were busy just before it began (their work is often what the frame waits for).
+struct Roll {
+	int64_t                   at[3] = {};
+	std::map<DWORD, uint64_t> cpu[3];
+	int                       newest = -1;
+};
+Roll g_roll;
+
+void RollStep(int64_t now) {
+	if (g_frame.active || g_tick.active) {
+		return;
+	}
+	if (g_roll.newest >= 0 && now - g_roll.at[g_roll.newest] < Ticks(100)) {
+		return;
+	}
+	const int slot   = (g_roll.newest + 1) % 3;
+	g_roll.at[slot]  = now;
+	auto& readings   = g_roll.cpu[slot];
+	readings.clear();
+	for (const DWORD tid : g_threadIds) {
+		readings[tid] = CpuOf(tid);
+	}
+	g_roll.newest = slot;
+}
+
+bool SystemTimes(uint64_t& idle, uint64_t& total) {
+	FILETIME i {}, k {}, u {};
+	if (GetSystemTimes(&i, &k, &u) == 0) {
+		return false;
+	}
+	const auto v = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+	idle         = v(i);
+	total        = v(k) + v(u); // kernel time includes idle time
+	return total != 0;
+}
+
+void AddPick(DWORD tid) {
+	if (g_busy.picks.size() >= 4 || std::find(g_busy.picks.begin(), g_busy.picks.end(), tid) != g_busy.picks.end()) {
+		return;
+	}
+	g_busy.picks.push_back(tid);
+	g_busy.samples[tid].reserve(128);
+}
 
 int g_stallNumber = 0;
 int g_logged      = 0;
@@ -962,6 +1048,30 @@ void BeginChannel(Channel& channel, int64_t began, int64_t now, DWORD tid) {
 		for (const DWORD other : g_threadIds) {
 			g_busy.cpu[other] = CpuOf(other);
 		}
+		SystemTimes(g_busy.sysIdle, g_busy.sysTotal);
+		// Threads busy for most of the last 100-300 ms: looked at from the start of the watch,
+		// so a stall that is over in 30 ms still shows what they were doing.
+		const int oldest = g_roll.newest < 0 ? -1 : (g_roll.newest + 1) % 3;
+		const int from   = oldest >= 0 && g_roll.at[oldest] != 0 ? oldest : g_roll.newest;
+		if (from >= 0) {
+			const double                          span = Ms(now - g_roll.at[from]);
+			std::vector<std::pair<double, DWORD>> hot;
+			for (const auto& [other, before] : g_roll.cpu[from]) {
+				const auto current = g_busy.cpu.find(other);
+				if (other == tid || other == g_frame.tid || other == g_tick.tid || before == 0 || current == g_busy.cpu.end() || current->second < before) {
+					continue;
+				}
+				const double ms = static_cast<double>(current->second - before) / 10000.0;
+				if (span >= 50 && ms >= span * 0.4) {
+					hot.push_back({ ms, other });
+				}
+			}
+			std::sort(hot.rbegin(), hot.rend());
+			for (size_t i = 0; i < hot.size() && i < 2; ++i) {
+				AddPick(hot[i].second);
+			}
+			g_busy.early = static_cast<int>(g_busy.picks.size());
+		}
 	}
 }
 
@@ -969,12 +1079,9 @@ void BusyStep(int64_t now) {
 	if (!g_busy.armed) {
 		return;
 	}
-	if (!g_busy.picked) {
+	if (!g_busy.picked && Ms(now - g_busy.at) >= 30) {
 		// Processor time is counted in steps of 10 ms, so wait for a few of them.
 		const double elapsed = Ms(now - g_busy.at);
-		if (elapsed < 30) {
-			return;
-		}
 		g_busy.picked = true;
 		std::vector<std::pair<double, DWORD>> used;
 		// Is a stalled thread idle, that is, held up by something else? Only then is the list
@@ -1029,8 +1136,7 @@ void BusyStep(int64_t now) {
 		}
 		std::sort(used.rbegin(), used.rend());
 		for (size_t i = 0; i < used.size() && i < 3; ++i) {
-			g_busy.picks.push_back(used[i].second);
-			g_busy.samples[used[i].second].reserve(128);
+			AddPick(used[i].second);
 		}
 		return;
 	}
@@ -1158,11 +1264,17 @@ void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thr
 		std::vector<std::pair<double, DWORD>> used;
 		std::vector<DWORD>                    ended;
 		const double                          span = Ms(endAt - g_busy.at);
+		double                                allMs = 0;
+		int                                   allThreads = 0;
 		for (const auto& [tid, before] : g_busy.cpu) {
 			if (tid == channel.tid || before == 0) {
 				continue;
 			}
 			const double otherMs = UsedSince(tid, before);
+			if (otherMs > 0) {
+				allMs += otherMs;
+				++allThreads;
+			}
 			const auto   looked  = g_busy.samples.find(tid);
 			if (otherMs < 0 && looked != g_busy.samples.end() && looked->second.size() >= 3) {
 				ended.push_back(tid);
@@ -1180,10 +1292,44 @@ void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thr
 				Add(body, "     %-44s busy, and ended before the stall did\n", ThreadLabel(tid).c_str());
 			}
 		}
+		// The load: is the frame thread short of a processor? Times are counted in 10 ms steps
+		// under Wine, so this is only said for stalls watched long enough.
+		uint64_t idleNow = 0, totalNow = 0;
+		if (span >= 25 && g_busy.sysTotal != 0 && SystemTimes(idleNow, totalNow) && totalNow > g_busy.sysTotal) {
+			SYSTEM_INFO info {};
+			GetSystemInfo(&info);
+			const double cpus  = std::max<DWORD>(1, info.dwNumberOfProcessors);
+			const double total = static_cast<double>(totalNow - g_busy.sysTotal);
+			const double busy  = std::clamp(1.0 - static_cast<double>(idleNow - g_busy.sysIdle) / total, 0.0, 1.0);
+			if (allThreads > 0) {
+				Add(body, "  processor load meanwhile (%.0f ms): %d other thread%s of the game used %.0f ms (%.1f processors' worth); the whole computer was %.0f%% busy (%.1f of %.0f "
+				          "logical processors)\n",
+				    span, allThreads, allThreads == 1 ? "" : "s", allMs, allMs / span, busy * 100, busy * cpus, cpus);
+			} else {
+				Add(body, "  processor load meanwhile (%.0f ms): no other thread of the game used measurable time; the whole computer was %.0f%% busy (%.1f of %.0f logical processors)\n",
+				    span, busy * 100, busy * cpus, cpus);
+			}
+			if (cpuShare >= 0 && cpuShare < 0.6 && watched >= 60 && busy > 0.85) {
+				Add(body, "  the frame thread got a processor for only %.0f%% of the time while the computer was nearly fully busy: it was held up by other work, not by its own\n",
+				    cpuShare * 100);
+			}
+		}
+		if (g_busy.early > 0) {
+			Add(body, "  looked at from the start: %d thread%s busy just before the stall began\n", g_busy.early, g_busy.early == 1 ? "" : "s");
+		}
+		lag::Blame  workerBlame;
+		std::string workerName;
+		size_t      workerSamples = 0;
 		for (const auto& [tid, samples] : g_busy.samples) {
 			if (samples.size() >= 3) {
 				Add(body, "  thread %s, %u samples:\n", ThreadLabel(tid).c_str(), static_cast<unsigned>(samples.size()));
-				body += lag::DescribeSamples(g_modules, samples.data(), samples.size(), "     ", nullptr);
+				lag::Blame blameOf;
+				body += lag::DescribeSamples(g_modules, samples.data(), samples.size(), "     ", &blameOf);
+				if (samples.size() > workerSamples && blameOf.waiting < 0.5) {
+					workerSamples = samples.size();
+					workerBlame   = blameOf;
+					workerName    = ThreadLabel(tid);
+				}
 			}
 		}
 
@@ -1194,6 +1340,10 @@ void FinishChannel(Channel& channel, int64_t duration, int64_t endAt, double thr
 			snprintf(text, sizeof(text), "the thread was mostly waiting, in %s (%s)", blame.label.c_str(), blame.kindNote.c_str());
 			blame.label += ", waiting";
 			headline = text;
+			if (!workerName.empty()) {
+				snprintf(text, sizeof(text), "; meanwhile thread %s was running %s (%s)", workerName.c_str(), workerBlame.label.c_str(), workerBlame.kindNote.c_str());
+				headline += text;
+			}
 		} else {
 			snprintf(text, sizeof(text), "%s (%s), %.0f%% of the time", blame.label.c_str(), blame.kindNote.c_str(), blame.share * 100);
 			headline = text;
@@ -1712,6 +1862,9 @@ void EverySecond(int64_t now, int seconds) {
 	if (seconds % 30 == 0) {
 		RefreshThreads();
 	}
+	if (seconds == 5 && g_cfg.unitCounts && !g_unitsLooked) {
+		FindUnitTable();
+	}
 	// The file is written the second after a stall and every 30 s: the game may be closed
 	// without the plugin being told.
 	PublishSummary(now, g_summaryDirty || seconds % 30 == 0);
@@ -1739,6 +1892,7 @@ DWORD WINAPI WatcherMain(void*) {
 		DrainBeats();
 		Detect(now);
 		SampleIfDue(now);
+		RollStep(now);
 		ProfileStep(now);
 		if (g_markRequest.exchange(false)) {
 			std::string mark;

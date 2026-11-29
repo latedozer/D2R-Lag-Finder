@@ -16,6 +16,7 @@
 namespace repair {
 
 // image 6ab3782c functions, the same ones the game's repair-all routine uses
+constexpr uint32_t kKnownImage   = 0x6AB3782C; // the image the addresses below are for
 constexpr uint64_t kGetStat      = 0x2f5020; // (unit, stat, layer) -> value
 constexpr uint64_t kMaxDur       = 0x2f4b60; // (item) -> max durability with bonuses
 constexpr uint64_t kMaxQty       = 0x3719e0; // (item) -> max quantity
@@ -150,7 +151,7 @@ bool NeedsRepair(const Copy& c) {
 
 uintptr_t FindClientItem(uint32_t id) {
 	uintptr_t buckets[128] = {};
-	if (!SafeReadBytes(g_exeBase + kClientUnits + 4 * 0x400, buckets, sizeof(buckets))) {
+	if (g_units.rva == 0 || !SafeReadBytes(g_exeBase + g_units.rva + 4 * 0x400, buckets, sizeof(buckets))) {
 		return 0;
 	}
 	int guard = 0;
@@ -163,7 +164,7 @@ uintptr_t FindClientItem(uint32_t id) {
 			if (header[2] == id) {
 				return unit;
 			}
-			if (!SafeReadBytes(unit + 0x158, &unit, sizeof(unit))) {
+			if (!SafeReadBytes(unit + g_units.next, &unit, sizeof(unit))) {
 				break;
 			}
 		}

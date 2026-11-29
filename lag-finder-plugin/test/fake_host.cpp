@@ -62,7 +62,12 @@ CRITICAL_SECTION g_hostLock;
 
 volatile int g_slowLogMs = 0; // while set, every log line takes this long (a slow disk)
 
+std::string g_logText;
 void __cdecl Log(const D2RL::PluginContext*, const char* message) noexcept {
+	EnterCriticalSection(&g_hostLock);
+	g_logText += message;
+	g_logText += "\n";
+	LeaveCriticalSection(&g_hostLock);
 	printf("  [plugin] %s\n", message);
 	fflush(stdout);
 	if (g_slowLogMs > 0) Sleep(static_cast<DWORD>(g_slowLogMs));
@@ -274,6 +279,21 @@ __attribute__((noinline)) uint64_t HookedGameFunction(int value) {
 	volatile uint64_t result = static_cast<uint64_t>(value) * 3;
 	for (int i = 0; i < 4; ++i) result = result + i;
 	return result;
+}
+
+// A long-lived "job thread": burns g_jobMs whenever g_jobGo is set (made before the plugin loads,
+// so it is in the plugin's first list of threads, like the game's job threads).
+volatile LONG g_jobGo = 0, g_jobMs = 0, g_jobStop = 0;
+HANDLE        g_jobDone = nullptr;
+DWORD WINAPI JobThread(void*) {
+	while (!g_jobStop) {
+		if (InterlockedExchange(&g_jobGo, 0) != 0) {
+			CallPlugin(g_slowBurn, g_jobMs);
+			SetEvent(g_jobDone);
+		}
+		Sleep(1);
+	}
+	return 0;
 }
 
 DWORD WINAPI SpinThread(void* ms) {
@@ -492,6 +512,8 @@ int main(int argc, char** argv) {
 	g_context.pluginLogPath    = logPath.c_str();
 	g_context.buildVersion     = "stand-in";
 
+	g_jobDone        = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	const HANDLE job = CreateThread(nullptr, 0, JobThread, nullptr, 0, nullptr);
 	const HMODULE dll = LoadLibraryA(argv[1]);
 	if (dll == nullptr) {
 		printf("cannot load %s (error %lu)\n", argv[1], GetLastError());
@@ -567,6 +589,15 @@ int main(int argc, char** argv) {
 		}
 		RunFrames(400);
 
+		// A job thread is busy for 400 ms; the frame waits for it only at the end, a short stall
+		// (over before the 30 ms pick): the job thread must be looked at from the start anyway.
+		Mark("job-wait");
+		g_jobMs = 400;
+		g_jobGo = 1;
+		RunFrames(345);
+		WaitForSingleObject(g_jobDone, INFINITE);
+		RunFrames(400);
+
 		Mark("game-update");
 		g_gameStallMs = 320;
 		RunFrames(900);
@@ -602,6 +633,8 @@ int main(int argc, char** argv) {
 	Check(WaitForSingleObject(unloader, 5000) == WAIT_OBJECT_0, "unload during a stall returns");
 	g_stopGame = true;
 	WaitForSingleObject(game, 2000);
+	g_jobStop = 1;
+	WaitForSingleObject(job, 2000);
 
 	// --- what was written ---
 	std::string spikes, summary, timeline, hooks;
@@ -645,6 +678,15 @@ int main(int argc, char** argv) {
 		const size_t others = other.find("other threads using the processor");
 		Check(others != std::string::npos && other.find("slow_plugin.dll", others) != std::string::npos, "other thread: the busy thread is traced into the other plugin");
 
+		const std::string jobWait = Section(spikes, "job-wait");
+		printf("----- job-wait -----\n%s\n", jobWait.c_str());
+		Check(Count(jobWait, "FRAME STALL") == 1, "job wait: one frame stall");
+		Check(jobWait.find("looked at from the start: 1 thread busy") != std::string::npos, "job wait: the job thread, busy before the stall, is picked at its start");
+		const size_t jobBlock = jobWait.find("\n  thread ");
+		Check(jobBlock != std::string::npos && jobWait.find("slow_plugin.dll", jobBlock) != std::string::npos, "job wait: the job thread's samples lead into the other plugin");
+		Check(jobWait.find("processor load meanwhile") != std::string::npos, "job wait: the processor load is given");
+		Check(jobWait.find("was running slow_plugin.dll") != std::string::npos, "job wait: the main cause names what the busy thread was running");
+
 		const std::string update = Section(spikes, "game-update");
 		Check(Count(update, "GAME UPDATE STALL") == 1 && Count(update, "FRAME STALL") == 0, "late game update: one game update stall, no frame stall");
 		Check(update.find("main cause: slow_plugin.dll (plugin)") != std::string::npos, "late game update: the other plugin is named");
@@ -677,6 +719,7 @@ int main(int argc, char** argv) {
 
 		Check(g_consoleText.find("while playing") != std::string::npos && g_consoleText.find("by main cause") != std::string::npos, "console: 'lag' prints the totals");
 		Check(summary.find("slow_plugin.dll (plugin)") != std::string::npos, "summary: the other plugin is in the totals");
+		Check(g_logText.find("unit counts: off") != std::string::npos, "unit counts: said to be off when the game's unit walkers are not there");
 		Check(summary.find("plugin log lines are flushed") == std::string::npos, "summary: no line about who flushes plugin log lines (0.6.0: D2RCore is not looked at)");
 	} else {
 		Check(burn.find("not traced (trace_stalls is off)") != std::string::npos, "timing only: the stall is listed without a cause");

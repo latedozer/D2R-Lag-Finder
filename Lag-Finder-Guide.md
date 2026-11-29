@@ -286,3 +286,29 @@ Kept: `lag repair` (compare both copies of your equipped items) and `repair_laye
 1.4.0 preview.9 the wear half of the fix says "NOT applied": the loader changes that code itself
 there, possibly fixing the bug. Wear a weapon down and try Repair All or `lag repair` to see.
 The charges half still applies.
+
+## 0.7.0 (2026-11-29): sturdier stall reports
+
+Made after a Cow Level session where the frame thread waited in the game's render-graph loop
+and no worker thread showed up in any report.
+
+- **Busy threads are looked at from the start of a stall.** Lag Finder now notes every
+  thread's processor time every 100 ms. When a stall begins, up to two threads that were busy
+  for most of the last 100-300 ms are sampled at once (before, a thread was only picked 30 ms
+  into the watch, so most 50-80 ms stalls showed none). The 30 ms pick still adds up to 3 more
+  (4 at most). The report says `looked at from the start: N threads busy just before the stall
+  began`.
+- **When the frame thread is only waiting**, the main cause also names what the busiest
+  sampled thread was running: `...mostly waiting, in D2R (the game); meanwhile thread 0230
+  "Fog:JobSystemThread" was running ...`.
+- **Processor load line:** `processor load meanwhile (N ms): X other threads of the game used
+  Y ms (Z processors' worth); the whole computer was P% busy (Q of 16 logical processors)`.
+  If the frame thread got a processor for under 60% of a 60 ms+ watch while the computer was
+  over 85% busy, the report says it was held up by other work. Times come in 10 ms steps under
+  Wine, so short stalls are rough.
+- **Monster / missile / item counts work on any game build.** The unit table's address is
+  read from the game's own "for every unit of type N" functions (found by their code shape),
+  not from a fixed address for one image stamp. The log says once, 5 s after start, where it
+  was found, or that counts are off.
+- `lag repair` still only runs on the 6ab3782c image (it calls game functions by address);
+  it now also takes the unit table from the finder.

@@ -6,6 +6,7 @@
 // 2. every function in the image can be stepped out of, from several places inside it,
 //    without reading outside the image or the stack copy;
 // 3. a made-up set of samples comes out as the expected report.
+#include <algorithm>
 #include "../lag_core.h"
 
 #include <cstdio>
@@ -213,5 +214,20 @@ int main(int argc, char** argv) {
 	}
 
 	printf("%s\n", g_failed == 0 ? "core test: ok" : "core test: FAILED");
+	// the client's unit table, found from the game's own walker functions
+	{
+		std::vector<lag::UnitWalker> walkers;
+		lag::FindUnitWalkers(image.data() + 0x1000, std::min<size_t>(image.size() - 0x1000, 0x1c00000), 0x1000, walkers);
+		const lag::UnitTable units = lag::PickUnitTable(walkers);
+		printf("  unit table: %zu walkers, table +0x%x, next +0x%x, %d agree\n", walkers.size(), units.rva, units.next, units.seen);
+		Check(units.rva == 0x2A23910 && units.next == 0x158, "unit table found by its walker functions (+0x2a23910, next +0x158)");
+		std::vector<lag::UnitWalker> few(walkers.begin(), walkers.begin() + std::min<size_t>(2, walkers.size()));
+		Check(lag::PickUnitTable(few).rva == 0, "two walkers are not enough to trust");
+		std::vector<uint8_t> noise(1 << 20);
+		for (size_t i = 0; i < noise.size(); ++i) noise[i] = static_cast<uint8_t>(i * 2654435761u >> 13);
+		std::vector<lag::UnitWalker> none;
+		lag::FindUnitWalkers(noise.data(), noise.size(), 0x1000, none);
+		Check(none.empty() && lag::PickUnitTable(none).rva == 0, "no table in other bytes");
+	}
 	return g_failed == 0 ? 0 : 1;
 }
